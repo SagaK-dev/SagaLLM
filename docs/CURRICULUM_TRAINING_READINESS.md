@@ -75,3 +75,44 @@ selection prohibited. No training, weight loading, dataset publication,
 heldout scoring or Issue #22 closure. No claim about rights to unrelated
 historical data. Do not treat this audit script as an enforcement hook in
 every possible training entry point.
+
+### Japanese Floyd wording for bilingual review
+
+PR #119's [readiness audit](https://github.com/SagaK-dev/SagaLLM/actions/runs/46214116857)
+and [CPU CI](https://github.com/SagaK-dev/SagaLLM/actions/runs/46214116758)
+passed at `8d4c0b4aa460325cfe2286568a71e4524dfe1cbf`. The archived
+membership remains the subject of the M2.7-a report. A separate proposed
+membership changes the task text for `unweighted_graph_distance-floyd-ja`.
+The [pilot design in #120](https://github.com/SagaK-dev/SagaLLM/pull/120) binds
+the archived membership. Substitution in that design would require new input pins.
+
+| Wording measured with the fixed Java answer | Sequence positions |
+| --- | ---: |
+| Archived prompt using “print min hops(a,b)” | 384 |
+| Explicit Japanese reference with “最短辺数を出力。到達不能は-1。” | 445 |
+| Proposed compact wording below | 384 |
+
+`Floyd: V=[0,n); n=1..20 m=0..190 無向(u v)*m a b -> 最短辺数(不通=-1)`
+
+**査読時の確認点**　固定した参照解答は、先頭の n, m、続く m 組の無向辺、最後の頂点 a, b を読み、
+Floyd–Warshall 法で a から b までの最短経路の辺数を出力する。
+新しい文面だけを読んで、入力順と両端の頂点を特定できるか、「Floyd」が指定の手法を指すか、
+「不通=-1」が到達不能時の出力だと読み取れるかを確認する。
+例えば無向辺が 0–1 と 1–2 のとき、2 から 0 の答えは 2。
+孤立頂点から他の頂点への答えは -1、始点と終点が同じなら 0。
+
+All 16 archived measurements are replayed before measuring the revision.
+The response and EOS occupy 292 supervised tokens. The [measurement
+report](../experiments/floyd_ja_prompt_review.json) records both membership
+digests and the candidate row digest to identify the exact wording under
+review. A reviewer decision for the previous digest cannot be applied to the
+revision. Adopting the proposal requires a new provenance inventory and review
+template bound to its membership. Human semantic and rights decisions remain pending.
+
+To reproduce with the refinement audit's dependencies and the original GitHub
+Actions ZIPs (parent 14738368209, refinement 15288796645), run:
+
+```sh
+PYTHONPATH=src python -m scripts.audit_floyd_japanese_prompt --parent-zip parent.zip --refinement-zip refinement.zip > floyd-review.json
+cmp experiments/floyd_ja_prompt_review.json floyd-review.json
+```

@@ -1,0 +1,60 @@
+{
+  "baseline_rows_replayed": 16,
+  "canonical_manifest_sha256": "1e9c0ff933c5096cf2d633e81ec0c90498006fab45397a28a4c073fbf181a23a",
+  "explicit_japanese_reference": {
+    "candidate_row_sha256": "3d4d297eea0c0f794df8ebe80e9db29e11192a8d965fabaad053c8caf7455ed7",
+    "eligible": false,
+    "fit": false,
+    "positions": 445,
+    "source_sha256": "f8e3ad084a7beff49ebd239c1b319391590b1c4abb64f5b53653f1061f0d6170",
+    "static_matches": {
+      "test": [],
+      "train": [],
+      "validation": []
+    },
+    "supervised_tokens": 292,
+    "task_sha256": "044721ef2e60989e7493f77d4020437766ef8f0abea2df83eeb1c27fbcbb9cb2"
+  },
+  "independent_evaluation": "NOT_RUN",
+  "previous": {
+    "candidate_row_sha256": "62f1ce46254902263fc8da6e7e5cf856ebbc2112e4645eede9da7d9a04db4dba",
+    "eligible": true,
+    "fit": true,
+    "positions": 384,
+    "source_sha256": "f8e3ad084a7beff49ebd239c1b319391590b1c4abb64f5b53653f1061f0d6170",
+    "static_matches": {
+      "test": [],
+      "train": [],
+      "validation": []
+    },
+    "supervised_tokens": 292,
+    "task_sha256": "59f0a68cd43e0bda094083b33ad6eda143bff70e68d852b16b75c9eed9b13d07"
+  },
+  "previous_artifact_id": 15288796645,
+  "previous_artifact_sha256": "3b4f173c8d0824856f54b55bc530880c20a66249b5471839329d2de869f1832e",
+  "previous_membership_sha256": "8e19a76ee86f816efb2248704c2c2ebc8aeeb34116678574435343521b16ea72",
+  "proposed": {
+    "candidate_row_sha256": "ec96fef34bb002ff94e4ac5dc32a408ac38acdb95c98db6755317294ebf255da",
+    "eligible": true,
+    "fit": true,
+    "positions": 384,
+    "source_sha256": "f8e3ad084a7beff49ebd239c1b319391590b1c4abb64f5b53653f1061f0d6170",
+    "static_matches": {
+      "test": [],
+      "train": [],
+      "validation": []
+    },
+    "supervised_tokens": 292,
+    "task_sha256": "9bb6ce341f044504448d557ed8c1163a84eb68e434fd83b47116ffa5c1f778b6"
+  },
+  "proposed_membership_sha256": "5ebea3a46ffc1dfd4ea7c19315e090e9bd30b16717898831f60ccc29ab80ebdc",
+  "rights_review": "REVIEW_REQUIRED",
+  "row_id": "unweighted_graph_distance-floyd-ja",
+  "schema": "sagallm-floyd-ja-prompt-review-v1",
+  "semantic_review": "REVIEW_REQUIRED",
+  "status": "PROPOSED_FOR_BILINGUAL_REVIEW",
+  "tokenizer_sha256": "186566808cb03e328cac9a6b7b384a8d0aefc54ccb83fbe97782a751726682fe",
+  "training_admission": "NOT_AUTHORIZED",
+  "training_performed": false,
+  "unchanged_rows": 15
+}

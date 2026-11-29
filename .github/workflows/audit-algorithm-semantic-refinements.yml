@@ -6,6 +6,9 @@ on:
       - 'src/sagallm/java_instruction_sft.py'
       - 'src/sagallm/tokenization.py'
       - 'scripts/audit_algorithm_semantic_*.py'
+      - 'scripts/audit_floyd_japanese_prompt.py'
+      - 'src/sagallm/java_curriculum_rights.py'
+      - 'experiments/floyd_ja_prompt_review.json'
       - 'scripts/audit_clarified_compact_prompts.py'
       - 'scripts/audit_algorithm_curriculum_admission.py'
       - 'scripts/verify_compact_algorithm_admission.py'
@@ -47,12 +50,15 @@ jobs:
           gh api repos/SagaK-dev/SagaLLM/actions/artifacts/14738368209/zip > "$tmp/parent.zip"
           gh api repos/SagaK-dev/SagaLLM/actions/artifacts/15264601685/zip > "$tmp/clarified.zip"
           gh api repos/SagaK-dev/SagaLLM/actions/artifacts/15286688230/zip > "$tmp/semantic.zip"
+          gh api repos/SagaK-dev/SagaLLM/actions/artifacts/15288796645/zip > "$tmp/refinement.zip"
           unset GH_TOKEN GITHUB_TOKEN
           for output in semantic-refinements.json "$tmp/replay.json"; do
             PYTHONPATH=src python -m scripts.audit_algorithm_semantic_refinements --parent-zip "$tmp/parent.zip" --clarified-zip "$tmp/clarified.zip" --semantic-zip "$tmp/semantic.zip" --output "$output"
           done
           cmp semantic-refinements.json "$tmp/replay.json"
           sha256sum semantic-refinements.json
+          PYTHONPATH=src python -m scripts.audit_floyd_japanese_prompt --parent-zip "$tmp/parent.zip" --refinement-zip "$tmp/refinement.zip" > "$tmp/floyd-review.json"
+          cmp experiments/floyd_ja_prompt_review.json "$tmp/floyd-review.json"
       - uses: actions/upload-artifact@v4
         with:
           name: algorithm-semantic-refinement-metadata
