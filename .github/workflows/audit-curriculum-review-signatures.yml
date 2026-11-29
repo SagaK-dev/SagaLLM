@@ -1,0 +1,42 @@
+name: SagaLLM curriculum review signature audit
+on:
+  pull_request:
+    paths:
+      - 'src/sagallm/java_curriculum_review_signatures.py'
+      - 'src/sagallm/java_curriculum_rights.py'
+      - 'src/sagallm/java_algorithm_*.py'
+      - 'tests/test_curriculum_review_signatures.py'
+      - '.github/workflows/audit-curriculum-review-signatures.yml'
+      - 'docs/CURRICULUM_REVIEW_SIGNATURES.md'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.repository == 'SagaK-dev/SagaLLM' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      PYTHONPATH: src
+      PYTHONHASHSEED: '0'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11.18'
+      - name: Test synthetic signatures on exact inventory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          gh api repos/SagaK-dev/SagaLLM/actions/artifacts/15288796645/zip > "$tmp/refinement.zip"
+          unset GH_TOKEN GITHUB_TOKEN
+          openssl version
+          export SAGA_REVIEW_SIGNATURE_REFINEMENT="$tmp/refinement.zip"
+          python -m unittest discover -s tests -p test_curriculum_review_signatures.py -v
+          echo 'SYNTHETIC_SIGNATURE_TESTS_ONLY; TRAINING NOT_AUTHORIZED'
