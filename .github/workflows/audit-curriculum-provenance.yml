@@ -8,6 +8,11 @@ on:
       - 'src/sagallm/java_large_corpus.py'
       - 'src/sagallm/java_ai.py'
       - 'scripts/audit_curriculum_provenance.py'
+      - 'scripts/floyd_review_inventory.py'
+      - 'scripts/audit_floyd_japanese_prompt.py'
+      - 'experiments/floyd_ja_prompt_review.json'
+      - 'docs/FLOYD_JA_BILINGUAL_REVIEW.md'
+      - 'tests/test_floyd_review_inventory.py'
       - 'tests/test_curriculum_rights.py'
       - 'docs/CURRICULUM_PROVENANCE_RIGHTS.md'
       - '.github/workflows/audit-curriculum-provenance.yml'
@@ -50,8 +55,16 @@ jobs:
           fi
           grep -F 'Curriculum training NOT_AUTHORIZED:' "$tmp/gate.log"
           sha256sum provenance/*.json
+          python -m unittest discover -s tests -p test_floyd_review_inventory.py -v
+          python -m scripts.audit_curriculum_provenance --refinement-zip "$tmp/refinement.zip" --floyd-proposal --output-dir floyd-packet
+          cp docs/FLOYD_JA_BILINGUAL_REVIEW.md floyd-packet/
       - uses: actions/upload-artifact@v4
         with:
           name: curriculum-provenance-pending-metadata
           path: provenance/*.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: floyd-ja-proposed-review-packet
+          path: floyd-packet/
           if-no-files-found: error

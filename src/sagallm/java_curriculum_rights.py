@@ -157,8 +157,8 @@ def exact_rows(report):
     return output
 
 
-def inventory(report):
-    rows = exact_rows(report)
+def index_components(rows):
+    """Bind each row to its task and shared reference source."""
     components = {}
     for row in rows:
         for kind, field, origin in (("task", "selected_task_sha256", "task_origin"),
@@ -174,10 +174,16 @@ def inventory(report):
         row["task_component"] = "task:" + row["selected_task_sha256"]
         row["source_component"] = "source:" + row["source_sha256"]
     require(len(components) == 24, "Component count drift")
+    return [components[k] for k in sorted(components)]
+
+
+def inventory(report):
+    rows = exact_rows(report)
+    components = index_components(rows)
     return {"schema": "sagallm-curriculum-provenance-inventory-v1", "snapshot_commit": SNAPSHOT,
             "source_artifact": ARTIFACT, "source_run": RUN, "source_zip_sha256": ZIP_SHA,
             "source_report_sha256": JSON_SHA, "membership_sha256": MEMBERSHIP,
-            "rows": rows, "components": [components[k] for k in sorted(components)],
+            "rows": rows, "components": components,
             "license_discovery": {"scope": "target commit, five conventional root paths via contents API",
                 "not_retrieved": ["LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING", "NOTICE"],
                 "conclusion": "NO_LICENSE_EVIDENCE_ESTABLISHED_BY_THIS_CHECK"},
