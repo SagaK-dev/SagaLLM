@@ -60,6 +60,10 @@ def backward_response_group(model, rows, *, expected_tokens, microbatch_size=4):
         n=int((y!=-100).sum())
         require(n>0 and bool((y[:-n]==-100).all()) and
                 bool((y[-n:]!=-100).all()),"Invalid response-only suffix mask")
+        # All supervised labels except the final one have a visible
+        # successor in x. A suffix mask/count alone cannot establish this.
+        require(bool((y[:-1][y[:-1]!=-100]==x[1:][y[:-1]!=-100]).all()),
+                "Shifted response label drift")
         if "response_tokens" in row:
             require(type(row["response_tokens"]) is int and row["response_tokens"]==n,
                     "Declared response count drift")
