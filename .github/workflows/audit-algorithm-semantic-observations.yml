@@ -1,0 +1,44 @@
+name: SagaLLM algorithm semantic observation audit
+on:
+  pull_request:
+    paths:
+      - 'scripts/audit_algorithm_semantic_observations.py'
+      - 'scripts/check_algorithm_semantic_observations.py'
+      - '.github/workflows/audit-algorithm-semantic-observations.yml'
+      - 'src/sagallm/java_algorithm_curriculum.py'
+      - 'src/sagallm/java_algorithm_compact_tasks.py'
+      - 'src/sagallm/java_algorithm_clarified_tasks.py'
+      - 'docs/ALGORITHM_SEMANTIC_OBSERVATIONS.md'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.repository == 'SagaK-dev/SagaLLM' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11.18'
+      - name: Bind pinned prompt evidence and exercise negative checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          gh api repos/SagaK-dev/SagaLLM/actions/artifacts/15264601685/zip > "$tmp/pr115.zip"
+          unset GH_TOKEN GITHUB_TOKEN
+          PYTHONPATH=src python -m scripts.audit_algorithm_semantic_observations --audit-zip "$tmp/pr115.zip" --output algorithm-semantic-observations.json
+          PYTHONPATH=src python -m scripts.check_algorithm_semantic_observations "$tmp/pr115.zip"
+          sha256sum algorithm-semantic-observations.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: algorithm-semantic-observation-metadata
+          path: algorithm-semantic-observations.json
+          if-no-files-found: error
