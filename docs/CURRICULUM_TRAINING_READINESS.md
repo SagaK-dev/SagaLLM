@@ -106,8 +106,7 @@ The response and EOS occupy 292 supervised tokens. The [measurement
 report](../experiments/floyd_ja_prompt_review.json) records both membership
 digests and the candidate row digest to identify the exact wording under
 review. A reviewer decision for the previous digest cannot be applied to the
-revision. Adopting the proposal requires a new provenance inventory and review
-template bound to its membership. Human semantic and rights decisions remain pending.
+revision. The [bilingual worksheet](FLOYD_JA_BILINGUAL_REVIEW.md) and the separate proposed review packet now bind that revision. Human semantic and rights decisions remain pending.
 
 To reproduce with the refinement audit's dependencies and the original GitHub
 Actions ZIPs (parent 14738368209, refinement 15288796645), run:
