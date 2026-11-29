@@ -76,13 +76,15 @@ heldout scoring or Issue #22 closure. No claim about rights to unrelated
 historical data. Do not treat this audit script as an enforcement hook in
 every possible training entry point.
 
-### M2.7-b Japanese Floyd wording for bilingual review
+### Japanese Floyd wording for bilingual review
 
 PR #119's [readiness audit](https://github.com/SagaK-dev/SagaLLM/actions/runs/46214116857)
 and [CPU CI](https://github.com/SagaK-dev/SagaLLM/actions/runs/46214116758)
 passed at `8d4c0b4aa460325cfe2286568a71e4524dfe1cbf`. The archived
 membership remains the subject of the M2.7-a report. A separate proposed
 membership changes the task text for `unweighted_graph_distance-floyd-ja`.
+The [pilot design in #120](https://github.com/SagaK-dev/SagaLLM/pull/120) binds
+the archived membership. Substitution in that design would require new input pins.
 
 | Wording measured with the fixed Java answer | Sequence positions |
 | --- | ---: |
