@@ -1,0 +1,57 @@
+name: SagaLLM curriculum provenance rights audit
+on:
+  pull_request:
+    paths:
+      - 'src/sagallm/java_curriculum_rights.py'
+      - 'src/sagallm/java_algorithm_*.py'
+      - 'src/sagallm/java_diverse_corpus.py'
+      - 'src/sagallm/java_large_corpus.py'
+      - 'src/sagallm/java_ai.py'
+      - 'scripts/audit_curriculum_provenance.py'
+      - 'tests/test_curriculum_rights.py'
+      - 'docs/CURRICULUM_PROVENANCE_RIGHTS.md'
+      - '.github/workflows/audit-curriculum-provenance.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.repository == 'SagaK-dev/SagaLLM' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      PYTHONHASHSEED: '0'
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11.18'
+      - name: Bind exact provenance, test blocked admission, reproduce metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          gh api repos/SagaK-dev/SagaLLM/actions/artifacts/15288796645/zip > "$tmp/refinement.zip"
+          unset GH_TOKEN GITHUB_TOKEN
+          export SAGA_CURRICULUM_REFINEMENT_ZIP="$tmp/refinement.zip"
+          python -m unittest discover -s tests -p test_curriculum_rights.py -v
+          python -m scripts.audit_curriculum_provenance --refinement-zip "$tmp/refinement.zip" --output-dir provenance
+          python -m scripts.audit_curriculum_provenance --refinement-zip "$tmp/refinement.zip" --output-dir "$tmp/replay"
+          diff -r provenance "$tmp/replay"
+          if python -m scripts.audit_curriculum_provenance --refinement-zip "$tmp/refinement.zip" --require-training-admission > "$tmp/gate.log" 2>&1; then
+            echo "ERROR: pending curriculum unexpectedly admitted" >&2
+            exit 1
+          fi
+          grep -F 'Curriculum training NOT_AUTHORIZED:' "$tmp/gate.log"
+          sha256sum provenance/*.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: curriculum-provenance-pending-metadata
+          path: provenance/*.json
+          if-no-files-found: error
