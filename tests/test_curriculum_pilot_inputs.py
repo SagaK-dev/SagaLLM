@@ -62,9 +62,11 @@ class UnitTests(unittest.TestCase):
                     [{"family":"new","id":"new"+str(i)} for i in range(16)]}
         plan=pilot.slot_plan(list(candidates),17)
         plan["replacement_positions"][0]=plan["replacement_positions"][1]
-        with patch.object(audit,"measure",return_value={"row_sha256":"0"*64}):
-            # Duplicate canonical digests fail closed before position checking.
-            with self.assertRaisesRegex(ValueError,"Duplicate canonical row"):
+        def measure(row, tok):
+            return {"row_sha256":audit.row_hash(row),"family":row["family"],
+                    "positions":20,"supervised":5}
+        with patch.object(audit,"measure",side_effect=measure):
+            with self.assertRaisesRegex(ValueError,"Replacement positions"):
                 audit.measured_schedule(rows,candidates,17,plan,None)
 
 
