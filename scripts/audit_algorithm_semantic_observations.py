@@ -75,7 +75,7 @@ def bind(report):
         (java_algorithm_clarified_tasks, "831c37a483c7b32fdfd1838394e5d81420d0ab72"),
     ):
         raw = Path(module.__file__).read_bytes()
-        blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\\0" + raw).hexdigest()
+        blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + bytes([0]) + raw).hexdigest()
         require(blob == expected, "Reviewed module drift: " + module.__name__)
     require(report["schema"] == "sagallm-clarified-compact-prompts-v1"
             and report["status"] == "FULL_TECHNICAL_FIT"
