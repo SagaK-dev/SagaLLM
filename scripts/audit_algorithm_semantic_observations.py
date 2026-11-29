@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import zipfile
 
+from sagallm import java_algorithm_curriculum, java_algorithm_compact_tasks, java_algorithm_clarified_tasks
 from sagallm.java_algorithm_curriculum import rows, canonical
 from sagallm.java_algorithm_compact_tasks import COMPACT_TASKS
 from sagallm.java_algorithm_clarified_tasks import PROPOSALS
@@ -67,6 +68,15 @@ def read_archive(path):
 
 
 def bind(report):
+    # The original wording must not drift even when a replacement is selected.
+    for module, expected in (
+        (java_algorithm_curriculum, "1f50a65e65e18e69e566058b3f35f021564f6a0e"),
+        (java_algorithm_compact_tasks, "5e9d6e099b01f38b51b538daf21f71d4a3218142"),
+        (java_algorithm_clarified_tasks, "831c37a483c7b32fdfd1838394e5d81420d0ab72"),
+    ):
+        raw = Path(module.__file__).read_bytes()
+        blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\\0" + raw).hexdigest()
+        require(blob == expected, "Reviewed module drift: " + module.__name__)
     require(report["schema"] == "sagallm-clarified-compact-prompts-v1"
             and report["status"] == "FULL_TECHNICAL_FIT"
             and report["context"] == 384 and report["selected_count"] == 16
