@@ -1,0 +1,60 @@
+name: SagaLLM curriculum pretraining readiness audit
+on:
+  pull_request:
+    paths:
+      - 'scripts/audit_curriculum_training_readiness.py'
+      - 'scripts/audit_curriculum_provenance.py'
+      - 'src/sagallm/java_curriculum_rights.py'
+      - 'src/sagallm/java_algorithm_*.py'
+      - 'tests/test_curriculum_training_readiness.py'
+      - '.github/workflows/audit-curriculum-training-readiness.yml'
+      - 'docs/CURRICULUM_TRAINING_READINESS.md'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.repository == 'SagaK-dev/SagaLLM' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PYTHONPATH: src
+      PYTHONHASHSEED: '0'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11.18'
+      - name: Reconcile archived evidence and enforce blocked readiness
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          gh api repos/SagaK-dev/SagaLLM/actions/artifacts/15288796645/zip > "$tmp/refinement.zip"
+          gh api repos/SagaK-dev/SagaLLM/actions/artifacts/15290548579/zip > "$tmp/provenance.zip"
+          gh api repos/SagaK-dev/SagaLLM/actions/artifacts/15257146273/zip > "$tmp/reference.zip"
+          gh api repos/SagaK-dev/SagaLLM/actions/artifacts/15258415001/zip > "$tmp/boundary.zip"
+          unset GH_TOKEN GITHUB_TOKEN
+          export SAGA_CURRICULUM_READINESS_DIR="$tmp"
+          python -m unittest discover -s tests -p test_curriculum_training_readiness.py -v
+          args=(--refinement "$tmp/refinement.zip" --provenance "$tmp/provenance.zip" --reference "$tmp/reference.zip" --boundary "$tmp/boundary.zip" --repo .)
+          python -m scripts.audit_curriculum_training_readiness "${args[@]}" --output curriculum-pretraining-readiness.json
+          python -m scripts.audit_curriculum_training_readiness "${args[@]}" --output "$tmp/replay.json"
+          cmp curriculum-pretraining-readiness.json "$tmp/replay.json"
+          if python -m scripts.audit_curriculum_training_readiness "${args[@]}" --require-ready > "$tmp/gate.log" 2>&1; then
+            echo "ERROR: unresolved curriculum admitted" >&2
+            exit 1
+          fi
+          grep -F 'Curriculum release BLOCKED:' "$tmp/gate.log"
+          sha256sum curriculum-pretraining-readiness.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: curriculum-pretraining-readiness-metadata
+          path: curriculum-pretraining-readiness.json
+          if-no-files-found: error
