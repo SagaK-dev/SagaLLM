@@ -143,8 +143,9 @@ def build(args):
     prior=readiness.build(args.refinement,args.provenance,args.reference,args.boundary,args.repo)
     inv=rights.inventory(rights.read_report(args.refinement))
     design=pilot.build_plan(prior,inv)
-    bound=readiness.read_archive(args.bound,(budget.ARTIFACT,2388,budget.ZIP,
-        {"curriculum-pilot-inputs.json":(args.bound_member_size,budget.REPORT)}))["curriculum-pilot-inputs.json"]
+    bound=inputs.build(args)
+    require(len(bound["prospective_schedules"])==len(design["design"]["plans"])==3,
+            "Seed coverage drift")
     with tempfile.TemporaryDirectory() as tmp:
         root=Path(tmp)
         tok,manifest=inputs.parent_inputs(args.parent,root)
@@ -156,6 +157,9 @@ def build(args):
         rows=[json.loads(line) for line in (data/"train.jsonl").read_text(encoding="utf8").splitlines()]
         pool=[inputs.measure(r,tokenizer) for r in rows]
         candidates={h:inputs.measure(r,tokenizer) for h,r in inputs.reconstruct_candidates(inv).items()}
+        require(len(pool)==17080 and len(candidates)==16
+                and sum(r["supervised"] for r in candidates.values())==previous["candidate_response_tokens_total"],
+                "Pool or candidate coverage drift")
         results=[]
         for abstract,observed in zip(design["design"]["plans"],bound["prospective_schedules"]):
             require(abstract["seed"]==observed["seed"],"Seed binding drift")
@@ -182,7 +186,6 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("refinement","provenance","reference","boundary","repo","readiness","pilot","parent","bound","feasibility"):
         p.add_argument("--"+name,type=Path,required=True)
-    p.add_argument("--bound-member-size",type=int,required=True)
     p.add_argument("--output",type=Path)
     p.add_argument("--require-executable",action="store_true")
     a=p.parse_args()
