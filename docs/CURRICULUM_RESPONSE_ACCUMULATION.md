@@ -28,3 +28,19 @@ authorization boundary before loading weights or materializing training
 data. This helper is not itself a security boundary or an authorization.
 No real curriculum training, TEST scoring, Java execution, independent
 evaluation, publication or promotion. Issue #22 stays open.
+
+## M2.7-d5: shifted-label integrity and multi-update optimizer parity
+
+The backward primitive now rejects any visible supervised label that is
+not equal to the next input token, before any model forward. The terminal
+label has no successor in x; this check does not authenticate terminal EOS,
+the original row, the tokenizer, or scheduled exposure.
+
+A synthetic regression compares three full-group AdamW updates against
+single-batch references, using varying group sizes, microbatch partitions,
+a decreasing fixture LR, weight decay 0.01 and one gradient clipping
+operation (norm 1.0) per update. It compares losses, gradients, clipping
+norms, parameters, AdamW moments and step counters within explicit
+tolerances. The fixture LR is not an approved curriculum schedule; the
+optimizer is only invoked by tests on random models. No adapter, training
+entry point, historical weights, real data or authorization is added.
