@@ -111,7 +111,8 @@ def verify_trace_contract(contract, trace_events, *, expected_contract_sha256):
             and len(contract["trace_plan"]) == len(contract["per_update_lr"]) == pilot.STEPS
             and contract["per_update_lr"] == [step_lr(LR,pilot.STEPS,i+1) for i in range(pilot.STEPS)],
             "Execution contract settings drift")
-    result = replay(trace_events, contract["trace_plan"])
+    result = replay(trace_events, contract["trace_plan"],
+                    contract_sha256=expected_contract_sha256, expected_lrs=contract["per_update_lr"])
     for e in trace_events:
         if e["kind"] == "intent":
             p = e["payload"]
