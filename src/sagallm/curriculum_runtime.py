@@ -6,7 +6,6 @@ Synthetic tests exercise it; historical state authenticity is not inferred.
 from copy import deepcopy
 import hashlib
 from importlib.metadata import version
-import math
 import os
 import platform
 import random
@@ -83,7 +82,10 @@ def model_snapshot(model):
     for name, p in model.named_parameters(remove_duplicate=False):
         aliases.setdefault(id(p), []).append(name)
     topology = {"layout": layout, "aliases": sorted(sorted(v) for v in aliases.values()),
-                "modules": [[name, type(m).__module__+"."+type(m).__qualname__]
+                "modules": [[name, type(m).__module__+"."+type(m).__qualname__,
+                             {k:getattr(m,k) for k in ("heads","kv_heads","head_dim",
+                                 "max_context","rope_theta","eps","in_features","out_features",
+                                 "num_embeddings","embedding_dim") if hasattr(m,k)}]
                             for name,m in model.named_modules()]}
     return {"config": model.config.to_dict(), "parameter_count": sum(p.numel() for p in params),
             "topology_sha256": digest(canonical(topology)), "state_sha256": h.hexdigest()}
@@ -111,6 +113,37 @@ def check_optimizer(model, optimizer, spec, lr, *, fresh=False):
         require(not optimizer.state and all(p.grad is None for p in model.parameters()),
                 "Expected fresh optimizer and clean gradients")
     return {k: list(v) if isinstance(v,tuple) else v for k,v in expected.items()}
+
+
+def optimizer_state_pin(model, optimizer, step):
+    """Bounded finite CPU AdamW moment/state digest, in parameter order."""
+    params=list(model.named_parameters())
+    require(set(optimizer.state).issubset({p for _,p in params}), "Foreign optimizer state")
+    if step==0:
+        require(not optimizer.state, "Expected empty optimizer state")
+        return digest(b"sagallm-adamw-empty-v1")
+    h=hashlib.sha256(b"sagallm-adamw-state-v1\0")
+    for name,p in params:
+        state=optimizer.state.get(p,{})
+        require(set(state)=={"step","exp_avg","exp_avg_sq"}, "AdamW moment keys drift")
+        counter=state["step"]
+        require(isinstance(counter,torch.Tensor) and counter.device.type=="cpu"
+                and counter.numel()==1 and float(counter)==step, "AdamW state step drift")
+        for key in ("exp_avg","exp_avg_sq"):
+            value=state[key]
+            require(isinstance(value,torch.Tensor) and value.device.type=="cpu"
+                    and value.dtype==torch.float32 and value.shape==p.shape
+                    and bool(torch.isfinite(value).all()), "Invalid AdamW moment")
+            if key=="exp_avg_sq":
+                require(bool((value>=0).all()), "Negative AdamW second moment")
+            header=canonical([name,key,list(value.shape),step])
+            h.update(struct.pack("<I",len(header)))
+            h.update(header)
+            flat=value.detach().contiguous().view(-1)
+            for i in range(0,flat.numel(),65536):
+                chunk=flat[i:i+65536].tolist()
+                h.update(struct.pack("<"+"f"*len(chunk),*chunk))
+    return h.hexdigest()
 
 
 def contract_digest(contract):
@@ -169,10 +202,11 @@ class RuntimeGuard:
                              "historical_checkpoint_loaded":False,
                              "training_admission":"NOT_AUTHORIZED"}
         self.state_sha256=actual["state_sha256"]
+        self.optimizer_sha256=optimizer_state_pin(model,optimizer,0)
         self.next_update=0
         self.poisoned=False
 
-    def check(self, model, optimizer, index, *, before_forward):
+    def check(self, model, optimizer, index, *, before_forward, after_step=False):
         require(not self.poisoned and model is self.model and optimizer is self.optimizer
                 and index==self.next_update and 0<=index<len(self.contract["per_update_lr"]),
                 "Runtime guard identity/update drift")
@@ -189,11 +223,16 @@ class RuntimeGuard:
         require(all(actual[k]==self.profile["initial_model"][k]
                     for k in ("config","parameter_count","topology_sha256")),
                 "Runtime model topology drift")
-        if before_forward:
+        if not after_step:
             require(actual["state_sha256"]==self.state_sha256,
                     "Model state drift between updates")
+            require(optimizer_state_pin(model,optimizer,index)==self.optimizer_sha256,
+                    "AdamW moment state drift")
+        return actual
 
     def returned(self, model, optimizer, index):
-        self.check(model,optimizer,index,before_forward=False)
-        self.state_sha256=model_snapshot(model)["state_sha256"]
+        actual=self.check(model,optimizer,index,before_forward=False,after_step=True)
+        self.state_sha256=actual["state_sha256"]
+        self.optimizer_sha256=optimizer_state_pin(model,optimizer,index+1)
         self.next_update+=1
+        return {"model_state_sha256":self.state_sha256,"optimizer_state_sha256":self.optimizer_sha256}
