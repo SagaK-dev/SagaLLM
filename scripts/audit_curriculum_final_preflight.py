@@ -142,6 +142,11 @@ def parent_and_evaluation(parent, inv):
                          "file_sha256":meta["sha256"],"ordered_row_sha256":pilot.digest(hashes)}
         require(not all_families.intersection(r["family"] for r in inv["rows"]),
                 "Candidate family collision")
+        for name in ("validation","test"):
+            old=report["original_split_counts"][name]
+            require(old["total"]==old["accepted"]==splits[name]["rows"]==228
+                    and old["excluded_too_long"]==0 and old["families_accepted"]==10,
+                    "Archived evaluation coverage drift")
     eval_plan={"schema":"sagallm-curriculum-evaluation-proposal-v1",
         "manifest_sha256":historical.DATA,"tokenizer_sha256":historical.TOKENIZER,
         "splits":splits,"membership":"ALL_CANONICAL_ROWS_IN_FILE_ORDER",
@@ -158,7 +163,8 @@ def parent_and_evaluation(parent, inv):
         "test_model_selection":False,"all_arms_identical_membership":True,
         "static_family_disjoint":True,"semantic_independence":"NOT_ESTABLISHED",
         "independent_benchmark":"NOT_ESTABLISHED","evaluation_encoding":"NOT_RUN",
-        "evaluation_scoring":"NOT_RUN","protocol_approval":"NOT_ESTABLISHED"}
+        "evaluation_scoring":"NOT_RUN","protocol_approval":"NOT_ESTABLISHED",
+        "historical_fit_evidence":"228_ROWS_PER_SPLIT_ACCEPTED_IN_V018_NOT_FRESH_ENCODING"}
     return parent_meta,{**eval_plan,"proposal_sha256":pilot.digest(eval_plan)}
 
 
