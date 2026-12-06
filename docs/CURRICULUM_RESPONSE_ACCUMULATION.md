@@ -44,3 +44,28 @@ norms, parameters, AdamW moments and step counters within explicit
 tolerances. The fixture LR is not an approved curriculum schedule; the
 optimizer is only invoked by tests on random models. No adapter, training
 entry point, historical weights, real data or authorization is added.
+
+
+## M2.7-d6: prospective ordered row binding and EOS checks
+
+The final supervised token has no visible successor. A new separate
+preparation helper re-encodes raw rows using the existing compact Java
+encoder, checks the terminal EOS against a caller-supplied expected ID,
+and rejects interior EOS. It verifies the entire prospective schedule
+digest using the d3 JSON serialization and validates ordered row identity
+using the existing canonical row hash. Duplicate rows across updates,
+wrong update indices, substitutions, count and position drift are rejected.
+Only fresh tensors and hash/count metadata are returned.
+
+The trusted caller must obtain the full schedule digest from the replayed
+d3 report and reconstruct the ordered groups, verify the tokenizer bytes
+against the historical pin, and supply the verified EOS ID. This helper
+does not itself authenticate a tokenizer object, load the historical
+artifact, prove the schedule's arm/seed provenance, certify exposure, or
+prevent mutation of returned tensors by a later caller. The helper is
+not wired into any training command; the independent admission boundary
+remains deny-only. A future adapter must bind these checks to each actual
+optimizer return and trace. Synthetic tests exercise identity, ordering,
+schedule pins, duplicate rows, count drift and EOS/shift tampering.
+No actual curriculum data, checkpoint, Java execution, training,
+evaluation, publication or promotion. Issue #22 stays open.

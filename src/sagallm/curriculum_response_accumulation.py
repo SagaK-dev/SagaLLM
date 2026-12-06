@@ -4,12 +4,15 @@ Not connected to any curriculum training entry point. Tests exercise only
 randomly initialized tiny models and synthetic token tensors. The caller
 must separately establish authorization before using real training data.
 """
+import hashlib
+import json
 import math
+import re
 
 import torch
 from torch.nn import functional as F
 
-from .java_instruction_sft import pack
+from .java_instruction_sft import encode_row, pack
 
 MAX_ROWS = 6
 MAX_CONTEXT = 384
@@ -93,3 +96,78 @@ def backward_response_group(model, rows, *, expected_tokens, microbatch_size=4):
     return {"rows":len(rows),"supervised_tokens":observed,
             "microbatches":steps,"padded_positions":padded,
             "response_loss":total_loss/observed,"optimizer_steps":0}
+
+
+def prepare_scheduled_group(raw_rows, *, schedule, expected_schedule_sha256,
+                            update_index, tokenizer, expected_eos_id):
+    """Re-encode ordered raw rows against a caller-pinned prospective schedule.
+
+    Schedule is the d3 list of groups of measured row metadata, serialized
+    exactly as pilot.digest. The caller must obtain the pin and tokenizer
+    from the independently verified replay, not from untrusted input.
+    No model, optimizer, file loading, or authorization is involved.
+    """
+    require(type(expected_schedule_sha256) is str and
+            re.fullmatch(r"[0-9a-f]{64}", expected_schedule_sha256),
+            "Invalid schedule pin")
+    require(type(schedule) is list and 1 <= len(schedule) <= 64,
+            "Invalid schedule length")
+    require(type(update_index) is int and 0 <= update_index < len(schedule),
+            "Invalid update index")
+    seen = set()
+    for group in schedule:
+        require(type(group) is list and 1 <= len(group) <= MAX_ROWS,
+                "Invalid scheduled group")
+        for entry in group:
+            require(type(entry) is dict and set(entry) ==
+                    {"row_sha256", "family", "positions", "supervised"},
+                    "Invalid scheduled row metadata")
+            h = entry["row_sha256"]
+            require(type(h) is str and re.fullmatch(r"[0-9a-f]{64}", h)
+                    and h not in seen, "Invalid or repeated scheduled row")
+            require(type(entry["family"]) is str and 0 < len(entry["family"]) <= 240
+                    and type(entry["positions"]) is int
+                    and type(entry["supervised"]) is int
+                    and 0 < entry["supervised"] <= entry["positions"] <= MAX_CONTEXT,
+                    "Invalid scheduled row dimensions")
+            seen.add(h)
+    digest = hashlib.sha256(
+        (json.dumps(schedule, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    ).hexdigest()
+    require(digest == expected_schedule_sha256, "Schedule digest drift")
+    group = schedule[update_index]
+    require(type(raw_rows) in (list, tuple) and len(raw_rows) == len(group),
+            "Scheduled row count drift")
+    require(type(expected_eos_id) is int and expected_eos_id >= 0
+            and tokenizer.SPECIAL["<eos>"] == expected_eos_id
+            and tokenizer.SPECIAL["<bos>"] != expected_eos_id,
+            "Tokenizer EOS drift")
+    encoded = []
+    for raw, entry in zip(raw_rows, group):
+        require(type(raw) is dict, "Invalid raw row")
+        # Byte-compatible with java_algorithm_curriculum.canonical.
+        h = hashlib.sha256(json.dumps(raw, sort_keys=True, ensure_ascii=False,
+            separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+        require(h == entry["row_sha256"] and raw.get("family") == entry["family"],
+                "Scheduled row identity drift")
+        row = encode_row(raw, tokenizer, MAX_CONTEXT)
+        require(row is not None, "Scheduled row exceeds context")
+        x, y = row["x"], row["y"]
+        n = int((y != -100).sum())
+        require(len(x) == len(y) == entry["positions"]
+                and n == row["response_tokens"] == entry["supervised"]
+                and bool((y[:-n] == -100).all())
+                and bool((y[-n:] != -100).all()),
+                "Scheduled response dimensions drift")
+        require(int(y[-1]) == expected_eos_id
+                and not bool((x == expected_eos_id).any()),
+                "Terminal EOS integrity drift")
+        require(bool((y[:-1][y[:-1] != -100] ==
+                      x[1:][y[:-1] != -100]).all()),
+                "Scheduled shifted label drift")
+        # Do not return prompt/source text or caller-owned encoded tensors.
+        encoded.append({"x": x, "y": y, "response_tokens": n})
+    return encoded, {"schedule_sha256": digest, "update_index": update_index,
+                     "row_sha256": [entry["row_sha256"] for entry in group],
+                     "supervised_tokens": sum(entry["supervised"] for entry in group),
+                     "sequence_positions": sum(entry["positions"] for entry in group)}
