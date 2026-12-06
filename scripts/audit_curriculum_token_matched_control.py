@@ -122,7 +122,7 @@ def alternative(pool, control, candidates, abstract, observed, *, collect=None):
             and m["supervised_tokens"]==t["supervised_tokens"]
             and m["updates"]==t["updates"]==64,"Schedule accounting drift")
     if collect is not None:
-        collect(abstract["seed"], {"canonical_only_control": control_groups,
+        collect(abstract["seed"], observed["control_mapping_sha256"], {"canonical_only_control": control_groups,
             "canonical_with_replacement_treatment": treatment_groups,
             "token_matched_control": matched_groups})
     return {"seed":abstract["seed"],"status":"EXACT_UPDATE_WISE_TOKEN_WITNESS",
@@ -167,10 +167,10 @@ def build(args, *, collect=None):
             require(len(raw_index)==len(rows) and not set(raw_index)&set(candidate_raw),
                     "Raw row identity collision")
             raw_index.update(candidate_raw)
-            def capture(seed, arms):
+            def capture(seed, original_pin, arms):
                 selected={r["row_sha256"]:raw_index[r["row_sha256"]]
                           for groups in arms.values() for g in groups for r in g}
-                collect(seed, arms, selected, tok.read_bytes())
+                collect(seed, original_pin, arms, selected, tok.read_bytes())
         else:
             capture=None
         require(len(pool)==17080 and len(candidates)==16
