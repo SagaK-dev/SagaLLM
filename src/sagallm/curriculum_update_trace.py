@@ -96,7 +96,7 @@ def valid_batches(batches, entry):
             "Microbatch accounting drift")
 
 
-def replay(events, plan, *, contract_sha256=None, expected_lrs=None):
+def replay(events, plan, *, contract_sha256=None, expected_lrs=None, runtime_sha256=None):
     """Validate transition order and re-count only completed optimizer returns."""
     pin = plan_pin(plan)
     require((contract_sha256 is None and expected_lrs is None) or
@@ -104,6 +104,8 @@ def replay(events, plan, *, contract_sha256=None, expected_lrs=None):
              and len(expected_lrs) == len(plan)
              and all(type(v) is float and math.isfinite(v) and v > 0 for v in expected_lrs)),
             "Invalid contract binding")
+    require(runtime_sha256 is None or (is_sha(runtime_sha256) and is_sha(contract_sha256)),
+            "Invalid runtime binding")
     tip, pending, backward, completed, final = ZERO, None, None, 0, None
     counts = {"rows": 0, "supervised_tokens": 0, "microbatches": 0, "padded_positions": 0}
     require(1 <= len(events) <= 3*MAX_UPDATES+2, "Trace event bound")
@@ -119,6 +121,8 @@ def replay(events, plan, *, contract_sha256=None, expected_lrs=None):
             header = {"schema": SCHEMA, "plan_sha256": pin, "training_admission": "NOT_AUTHORIZED"}
             if contract_sha256 is not None:
                 header["contract_sha256"] = contract_sha256
+            if runtime_sha256 is not None:
+                header["runtime_sha256"] = runtime_sha256
             require(kind == "header" and p == header, "Trace header drift")
         elif kind == "intent":
             require(pending is None and completed < len(plan)
@@ -174,11 +178,12 @@ def replay(events, plan, *, contract_sha256=None, expected_lrs=None):
 
 
 class CurriculumUpdateTrace:
-    def __init__(self, path, plan, *, contract_sha256=None, expected_lrs=None):
+    def __init__(self, path, plan, *, contract_sha256=None, expected_lrs=None, runtime_sha256=None):
         self.plan = deepcopy(plan)
         pin = plan_pin(self.plan)
         self.contract_sha256 = contract_sha256
         self.expected_lrs = deepcopy(expected_lrs)
+        self.runtime_sha256 = runtime_sha256
         self.events = []
         self.poisoned = False
         self.handle = Path(path).open("xb")
@@ -186,6 +191,8 @@ class CurriculumUpdateTrace:
             header = {"schema": SCHEMA, "plan_sha256": pin, "training_admission": "NOT_AUTHORIZED"}
             if contract_sha256 is not None:
                 header["contract_sha256"] = contract_sha256
+            if runtime_sha256 is not None:
+                header["runtime_sha256"] = runtime_sha256
             self.append("header", header)
         except BaseException:
             self.handle.close()
@@ -204,7 +211,7 @@ class CurriculumUpdateTrace:
                 "kind": kind, "payload": deepcopy(payload)}
         event = {**body, "event_sha256": digest(canonical(body))}
         summary = replay(self.events+[event], self.plan, contract_sha256=self.contract_sha256,
-                         expected_lrs=self.expected_lrs)
+                         expected_lrs=self.expected_lrs, runtime_sha256=self.runtime_sha256)
         raw = canonical(event)+b"\n"
         require(self.handle.tell()+len(raw) <= MAX_BYTES, "Trace size bound")
         try:
@@ -219,7 +226,7 @@ class CurriculumUpdateTrace:
 
     def stop(self):
         state = replay(self.events, self.plan, contract_sha256=self.contract_sha256,
-                       expected_lrs=self.expected_lrs)
+                       expected_lrs=self.expected_lrs, runtime_sha256=self.runtime_sha256)
         require(state["pending_update"] is None, "Cannot stop unresolved update")
         reason = "PLAN_COMPLETE" if state["optimizer_returns"] == len(self.plan) else "EARLY_STOP"
         return self.append("stop", {"reason": reason,
@@ -236,14 +243,22 @@ def check_adamw_steps(optimizer, params, expected):
                 and float(step) == expected, "AdamW step counter drift")
 
 
-def traced_update(model, optimizer, trace, rows, row_hashes):
+def traced_update(model, optimizer, trace, rows, row_hashes, *, runtime_guard=None):
     """Internal prospective adapter: no admission, checkpoint or dataset loading."""
     state = replay(trace.events, trace.plan, contract_sha256=trace.contract_sha256,
-                   expected_lrs=trace.expected_lrs)
+                   expected_lrs=trace.expected_lrs, runtime_sha256=trace.runtime_sha256)
     index = state["optimizer_returns"]
     require(not trace.poisoned and state["stop_reason"] is None
             and state["pending_update"] is None and index < len(trace.plan),
             "Trace unavailable for update")
+    require((runtime_guard is None and trace.runtime_sha256 is None) or
+            (runtime_guard is not None and trace.runtime_sha256 == runtime_guard.profile_sha256
+             and trace.contract_sha256 == runtime_guard.contract_sha256
+             and trace.plan == runtime_guard.contract["trace_plan"]
+             and trace.expected_lrs == runtime_guard.contract["per_update_lr"]),
+            "Runtime guard binding drift")
+    if runtime_guard is not None:
+        runtime_guard.check(model,optimizer,index,before_forward=True)
     expected = trace.plan[index]
     entry, predicted = prepared_entry(rows, row_hashes, expected["microbatch_size"])
     require(entry == expected, "Prepared group differs from plan")
@@ -276,13 +291,19 @@ def traced_update(model, optimizer, trace, rows, row_hashes):
         trace.append("backward", {"intent_sha256": intent, "packed": observed,
             "loss": result["response_loss"], "clip_norm": float(norm)})
         require(optimizer.param_groups[0]["lr"] == lr, "Optimizer LR drift before step")
+        if runtime_guard is not None:
+            runtime_guard.check(model,optimizer,index,before_forward=False)
         stage = "OPTIMIZER_OUTCOME_UNCERTAIN"
         optimizer.step()
         check_adamw_steps(optimizer, params, index+1)
+        if runtime_guard is not None:
+            runtime_guard.returned(model,optimizer,index)
         return trace.append("optimizer_returned", {
             "backward_sha256": trace.events[-1]["event_sha256"],
             "optimizer_returns": index+1, "adamw_step": index+1})
     except BaseException:
+        if runtime_guard is not None:
+            runtime_guard.poisoned = True
         if not trace.poisoned:
             try:
                 trace.append("stop", {"reason": stage, "optimizer_returns": index})
@@ -292,7 +313,8 @@ def traced_update(model, optimizer, trace, rows, row_hashes):
         raise
 
 
-def verify_trace(path, plan, *, expected_sha256=None, contract_sha256=None, expected_lrs=None):
+def verify_trace(path, plan, *, expected_sha256=None, contract_sha256=None, expected_lrs=None,
+                 runtime_sha256=None):
     p = Path(path)
     require(p.is_file() and not p.is_symlink() and 0<p.stat().st_size<=MAX_BYTES,
             "Unsafe trace path")
@@ -307,4 +329,4 @@ def verify_trace(path, plan, *, expected_sha256=None, contract_sha256=None, expe
         require(line == canonical(obj), "Noncanonical trace line")
         events.append(obj)
     return {**replay(events, plan, contract_sha256=contract_sha256,
-                     expected_lrs=expected_lrs), "trace_sha256": sha}
+                     expected_lrs=expected_lrs, runtime_sha256=runtime_sha256), "trace_sha256": sha}
