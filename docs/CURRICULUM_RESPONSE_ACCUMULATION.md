@@ -106,3 +106,45 @@ training environment. Schedule arm/seed provenance, exact optimizer
 exposure, authorization, rights and semantic review remain separate.
 No real curriculum training, model loading, Java execution, TEST scoring,
 publication or promotion. Issue #22 remains open.
+
+
+## M2.7-d8: variable-microbatch prospective update journal
+
+A new local JSONL journal binds an ordered prospective plan (at most 64
+updates, six rows per update, four rows per microbatch). The plan must
+contain the d7 encoded group digest, ordered raw row hashes, supervised
+token count, sequence positions, microbatch size and padded positions.
+Its provenance is not authenticated by this journal: the future caller
+must derive and independently pin the plan from the verified schedule and
+tokenizer before admitting an experiment.
+
+The internal adapter checks freshly fingerprinted tensors against the
+plan and records an fsync'ed intent before forward. It observes packed
+input and label hashes at each pre-forward boundary and compares them
+against the predicted packing. After successful backward it records
+the observations, loss and clipping norm. It checks that the single
+AdamW parameter group matches the model, its LR is unchanged before
+step, and every trainable parameter's AdamW step counter advances
+from the expected prior count. Only then does it record a successful
+optimizer return. Counts in the replay summary include only recorded
+returns, not mere preparation, attempted forward or partial backward.
+LR is observed, not validated against an approved pilot LR schedule.
+
+The journal supports explicit plan completion, early stop, pre-optimizer
+failure and uncertain optimizer outcome. An exception during the optimizer
+call may leave modified parameters; do not retry or interpret an absent
+return as proof of no mutation. Failed or interrupted writes leave
+incomplete/unusable evidence. No resume or overwrite is supported.
+A failed backward does not preserve per-microbatch observations; its
+intent describes predicted packing, not completed exposure. The verifier
+recounts the hash-chained events against a caller-provided plan and can
+verify an externally supplied trace file digest. A locally generated hash
+chain can be rewritten; it is not an authenticated attestation, proof of
+gradient influence, a checkpoint binding, or historical exposure proof.
+
+Only synthetic random CPU models and synthetic rows exercise the new
+adapter in tests. No production trainer, command, historical model loader,
+real curriculum dataset or authorization is connected. The journal
+explicitly retains NOT_AUTHORIZED. No real curriculum training, Java
+execution, TEST scoring, independent evaluation, publication, promotion
+or Issue #22 closure.
