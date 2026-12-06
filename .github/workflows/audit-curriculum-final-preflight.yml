@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'scripts/audit_curriculum_*.py'
+      - 'scripts/prepare_curriculum_private_review.py'
       - 'src/sagallm/curriculum_*.py'
       - 'src/sagallm/java_*.py'
       - 'src/sagallm/model.py'
@@ -37,7 +38,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/f4-wheels" f4-evidence
-          python -m pip download --only-binary=:all: --dest "$RUNNER_TEMP/f4-wheels" --index-url https://pypi.org/simple --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.15.0+cpu' -r requirements/pilot-46104477318-observed.txt
+          mkdir -p "$RUNNER_TEMP/f4-torch"
+          python -m pip download --only-binary=:all: --no-deps --dest "$RUNNER_TEMP/f4-torch" --index-url https://download.pytorch.org/whl/cpu 'torch==2.15.0+cpu'
+          torch_wheels=("$RUNNER_TEMP/f4-torch"/*.whl)
+          test "${torch_wheels[*]}" != "$RUNNER_TEMP/f4-torch/*.whl"
+          test "${#torch_wheels[@]}" -eq 1
+          python -m pip download --only-binary=:all: --dest "$RUNNER_TEMP/f4-wheels" --index-url https://pypi.org/simple "${torch_wheels[0]}" -r requirements/pilot-46104477318-observed.txt
           python -m scripts.audit_curriculum_wheel_lock --wheelhouse "$RUNNER_TEMP/f4-wheels" --lock f4-evidence/requirements.lock --manifest f4-evidence/wheels.json
           python -m venv "$RUNNER_TEMP/f4-venv"
           "$RUNNER_TEMP/f4-venv/bin/python" -m pip install --no-index --find-links "$RUNNER_TEMP/f4-wheels" --require-hashes --no-deps -r f4-evidence/requirements.lock
