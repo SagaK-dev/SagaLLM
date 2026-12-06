@@ -1,0 +1,71 @@
+name: SagaLLM curriculum execution contract audit
+on:
+  pull_request:
+    paths:
+      - 'scripts/audit_curriculum_*.py'
+      - 'scripts/audit_v018_training.py'
+      - 'src/sagallm/java_curriculum_rights.py'
+      - 'src/sagallm/java_algorithm_*.py'
+      - 'src/sagallm/java_*corpus.py'
+      - 'src/sagallm/java_instruction_sft.py'
+      - 'src/sagallm/tokenization.py'
+      - 'src/sagallm/curriculum_response_accumulation.py'
+      - 'src/sagallm/curriculum_update_trace.py'
+      - 'src/sagallm/exposure_trace.py'
+      - 'src/sagallm/sft_lr_schedule.py'
+      - 'tests/test_curriculum_execution_contract.py'
+      - '.github/workflows/audit-curriculum-execution-contract.yml'
+      - 'docs/CURRICULUM_EXECUTION_CONTRACT.md'
+      - 'requirements/pilot-46104477318-observed.txt'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.repository == 'SagaK-dev/SagaLLM' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      PYTHONPATH: src
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      PYTHONHASHSEED: '0'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11.18'
+      - run: |
+          python -m pip install 'torch==2.15.0+cpu' --index-url https://download.pytorch.org/whl/cpu -c requirements/pilot-46104477318-observed.txt
+          python -m pip install -r requirements/pilot-46104477318-observed.txt
+      - name: Synthetic contract tests
+        run: python -m unittest discover -s tests -p test_curriculum_execution_contract.py -v
+      - name: Replay pinned artifacts and produce prospective contracts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          for spec in refinement:15288796645 provenance:15290548579 reference:15257146273 boundary:15258415001 readiness:15291041683 pilot:15296432078 parent:14743051466 bound:15296383252 feasibility:15296438318 matched:15296707336; do
+            gh api "repos/SagaK-dev/SagaLLM/actions/artifacts/${spec#*:}/zip" > "$tmp/${spec%:*}.zip"
+          done
+          unset GH_TOKEN GITHUB_TOKEN
+          args=(--repo . --refinement "$tmp/refinement.zip" --provenance "$tmp/provenance.zip" --reference "$tmp/reference.zip" --boundary "$tmp/boundary.zip" --readiness "$tmp/readiness.zip" --pilot "$tmp/pilot.zip" --parent "$tmp/parent.zip" --bound "$tmp/bound.zip" --feasibility "$tmp/feasibility.zip" --matched "$tmp/matched.zip")
+          python -m scripts.audit_curriculum_execution_contract "${args[@]}" --output curriculum-execution-contract.json
+          if python -m scripts.audit_curriculum_execution_contract "${args[@]}" --output "$tmp/denied.json" --require-executable > "$tmp/gate.log" 2>&1; then
+            echo "ERROR: unauthorized pilot admitted"
+            exit 1
+          fi
+          grep -F 'Execution contract BLOCKED: training not authorized' "$tmp/gate.log"
+          test ! -e "$tmp/denied.json"
+          sha256sum curriculum-execution-contract.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: curriculum-execution-contract-metadata
+          path: curriculum-execution-contract.json
+          if-no-files-found: error
