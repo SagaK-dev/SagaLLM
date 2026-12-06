@@ -2,6 +2,7 @@
 from io import BytesIO
 from pathlib import Path
 import tempfile
+import json
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -15,6 +16,7 @@ from sagallm.curriculum_production_adapter import (run_production_curriculum,
     TrainingNotAuthorized, production_status)
 from scripts import audit_curriculum_final_preflight as f4
 from scripts import audit_curriculum_wheel_lock as wheels
+from scripts import prepare_curriculum_private_review as review
 from sagallm import java_curriculum_rights as rights
 
 
@@ -74,6 +76,27 @@ class PreflightTests(unittest.TestCase):
             run_production_curriculum(contract_path=Trap(),checkpoint_path=Trap(),
                 dataset_path=Trap(),profile_path=Trap(),grant_path=Trap(),output_path=Trap())
         self.assertEqual(production_status()["optimizer_updates"],0)
+
+    def test_private_review_files_are_exclusive_and_pending(self):
+        materials={"packet":{"rights":[{"decision":"PENDING"}]*24,
+                              "semantics":[{"decision":"PENDING"}]*16},
+                   "semantic_worksheets":[{"decision":"PENDING"}]*16,
+                   "rights_components":[{}]*24}
+        with tempfile.TemporaryDirectory() as tmp:
+            output=Path(tmp)/"private"
+            with patch.object(review.rights,"read_report"), \
+                 patch.object(review.rights,"inventory"), \
+                 patch.object(review,"review_materials",return_value=materials):
+                result=review.prepare("fixture",output)
+                self.assertEqual(result["training_admission"],"NOT_AUTHORIZED")
+                self.assertEqual(result["rights_pending"],24)
+                self.assertEqual(result["semantics_pending"],16)
+                with self.assertRaises(FileExistsError):
+                    review.prepare("fixture",output)
+            packet=json.loads((output/"review-submission.json").read_bytes())
+            self.assertTrue(all(r["decision"]=="PENDING" for r in packet["rights"]+packet["semantics"]))
+            self.assertEqual((output/"review-submission.json").stat().st_mode & 0o777,0o600)
+            self.assertEqual((output/"evidence").stat().st_mode & 0o777,0o700)
 
     def test_wheel_lock_metadata_and_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
