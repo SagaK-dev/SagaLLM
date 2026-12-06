@@ -122,6 +122,15 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(result["pending_update"],0)
         self.assertTrue(any(int(s["step"])==1 for s in self.opt.state.values()))
 
+    def test_optimizer_noop_return_not_counted(self):
+        with CurriculumUpdateTrace(self.path,self.plan) as trace:
+            with patch.object(self.opt,"step",return_value=None):
+                with self.assertRaisesRegex(ValueError,"AdamW step counter drift"):
+                    self.update(trace)
+        result = verify_trace(self.path,self.plan)
+        self.assertEqual(result["stop_reason"],"OPTIMIZER_OUTCOME_UNCERTAIN")
+        self.assertEqual(result["optimizer_returns"],0)
+
     def test_actual_packing_drift_rejected(self):
         from sagallm.java_instruction_sft import pack
         def changed(rows):
