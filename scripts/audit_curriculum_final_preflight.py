@@ -106,7 +106,10 @@ def parent_and_evaluation(parent, inv):
             require(0<info.file_size<=MAX_CHECKPOINT and not info.flag_bits&1,
                     "Parent checkpoint bounds")
             raw=z.read(info)
-            report=json.loads(z.read("java-context-model/train-report.json"))
+            report_raw=z.read("java-context-model/train-report.json")
+            require(len(report_raw)<=1024*1024 and rights.sha(report_raw)==historical.REPORT,
+                    "Parent report pin drift")
+            report=json.loads(report_raw)
         tokenizer=load_tokenizer(tok)
         parent_meta=inspect_checkpoint(raw,expected_sha256=historical.BEST,
             expected_parameters=1722048,context=384,tokenizer_vocab=tokenizer.vocab_size,
@@ -144,6 +147,10 @@ def parent_and_evaluation(parent, inv):
         "splits":splits,"membership":"ALL_CANONICAL_ROWS_IN_FILE_ORDER",
         "context":384,"batch_size":4,"overlength_policy":"FAIL_CLOSED_NO_TRUNCATION_OR_SUBSTITUTION",
         "validation_updates":[0,16,32,48,64],
+        "frozen_parent_baseline":"SAME_VALIDATION_AND_TEST_MEMBERSHIP_NO_UPDATES",
+        "comparisons":["TREATMENT_MINUS_TOKEN_MATCHED_CONTROL",
+                       "TREATMENT_MINUS_ORIGINAL_CONTROL","EACH_ARM_MINUS_FROZEN_PARENT"],
+        "seed_aggregation":"REPORT_ALL_THREE_PAIRED_DELTAS_AND_ARITHMETIC_MEAN_NO_SIGNIFICANCE_CLAIM",
         "primary_metric":"SUM_RESPONSE_CROSS_ENTROPY_DIVIDED_BY_SUPERVISED_TOKENS",
         "selection":"LOWEST_FINITE_VALIDATION_LOSS_EARLIEST_UPDATE_ON_EXACT_TIE",
         "incomplete_run_policy":"NO_COMPARATIVE_CLAIM",
