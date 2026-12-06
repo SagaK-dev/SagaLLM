@@ -3,6 +3,9 @@ on:
   pull_request:
     paths:
       - 'src/sagallm/curriculum_response_accumulation.py'
+      - 'src/sagallm/curriculum_update_trace.py'
+      - 'src/sagallm/exposure_trace.py'
+      - 'tests/test_curriculum_update_trace.py'
       - 'src/sagallm/java_instruction_sft.py'
       - 'src/sagallm/tokenization.py'
       - 'scripts/audit_curriculum_pilot_inputs.py'
@@ -40,6 +43,7 @@ jobs:
       - name: Synthetic gradient, optimizer and tokenizer parity
         run: |
           python -m unittest discover -s tests -p test_curriculum_response_accumulation.py -v
+          python -m unittest discover -s tests -p test_curriculum_update_trace.py -v
           echo 'SYNTHETIC_RANDOM_MODEL_ONLY; CURRICULUM_TRAINING NOT_AUTHORIZED'
       - name: Verify historical tokenizer bytes and synthetic encoding
         env:

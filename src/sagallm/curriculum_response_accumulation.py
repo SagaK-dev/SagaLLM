@@ -25,7 +25,8 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def backward_response_group(model, rows, *, expected_tokens, microbatch_size=4):
+def backward_response_group(model, rows, *, expected_tokens, microbatch_size=4,
+                            _observe_microbatch=None):
     """Accumulate sum CE / total supervised labels, without an optimizer step.
 
     Requires clean gradients, CPU float32 parameters, and explicit expected
@@ -79,6 +80,8 @@ def backward_response_group(model, rows, *, expected_tokens, microbatch_size=4):
     try:
         for i in range(0,len(rows),microbatch_size):
             x,y=pack(rows[i:i+microbatch_size])
+            if _observe_microbatch is not None:
+                _observe_microbatch(x, y)
             logits=model(x).logits
             require(logits.shape==(*x.shape,vocab),"Unexpected logits shape")
             loss=F.cross_entropy(logits.reshape(-1,vocab).float(),y.reshape(-1),
