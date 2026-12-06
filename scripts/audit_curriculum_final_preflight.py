@@ -16,9 +16,11 @@ from sagallm import java_curriculum_rights as rights
 from sagallm import java_diverse_corpus as corpus
 from sagallm.config import ModelConfig
 from sagallm.model import SagaTransformer
-from sagallm.curriculum_runtime import model_snapshot
+from sagallm.curriculum_runtime import model_snapshot, environment
+from sagallm.curriculum_production_adapter import production_status
 from sagallm.tokenization import load_tokenizer
 from scripts import audit_curriculum_admission as admission
+from scripts import audit_curriculum_wheel_lock as wheels
 from scripts import audit_curriculum_pilot_inputs as inputs
 from scripts import audit_curriculum_pilot_design as pilot
 from scripts import audit_v018_training as historical
@@ -182,6 +184,11 @@ def build(args):
             and previous["blocking_count"]==12 and previous["training_performed"] is False,
             "Admission evidence scope drift")
     inv=rights.inventory(rights.read_report(args.refinement))
+    entries=wheels.inventory(args.wheelhouse)
+    manifest=json.loads(args.wheel_manifest.read_bytes())
+    require(manifest["wheels"]==entries and args.wheel_lock.read_text()==wheels.lock_text(entries),
+            "Final preflight wheel lock drift")
+    installed=wheels.verify_installed(entries)
     parent, evaluation=parent_and_evaluation(args.parent,inv)
     review=review_materials(inv)
     if args.private_review_output is not None:
@@ -191,20 +198,24 @@ def build(args):
         with os.fdopen(fd,"wb") as f:f.write(pilot.serialized(review))
     return {"schema":"sagallm-curriculum-final-preflight-v1",
             "source_admission":{"artifact_id":F3[0],"run_id":F3[1],"report_sha256":F3[5]},
+            "environment":{"wheel_manifest_sha256":wheels.sha(args.wheel_manifest),
+                           "wheel_lock_sha256":wheels.sha(args.wheel_lock),
+                           "installed":installed,"observed":environment(),
+                           "full_platform_lock":"NOT_ESTABLISHED"},
             "parent":parent,"evaluation_proposal":evaluation,
             "review":{"rights_pending":len(review["packet"]["rights"]),
                       "semantics_pending":len(review["packet"]["semantics"]),
                       "packet_sha256":pilot.digest(review["packet"]),
                       "private_materials_generated_in_memory":True,
                       "human_approval":"NOT_ESTABLISHED"},
-            "production_adapter":"DENY_ONLY","training_admission":"NOT_AUTHORIZED",
+            "production_adapter":production_status(),"training_admission":"NOT_AUTHORIZED",
             "training_performed":False,"independent_evaluation":"NOT_RUN",
             "issue_22":"OPEN_NOT_RESOLVED"}
 
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    for n in ("admission","refinement","parent","output"):
+    for n in ("admission","refinement","parent","output","wheelhouse","wheel-manifest","wheel-lock"):
         p.add_argument("--"+n,type=Path,required=True)
     p.add_argument("--private-review-output",type=Path)
     p.add_argument("--require-executable",action="store_true")
