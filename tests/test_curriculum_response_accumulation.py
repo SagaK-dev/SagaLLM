@@ -2,6 +2,9 @@
 from copy import deepcopy
 import hashlib
 import json
+import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -11,7 +14,9 @@ from sagallm.config import ModelConfig
 from sagallm.model import SagaTransformer
 from sagallm.java_instruction_sft import encode_row, pack
 from sagallm.curriculum_response_accumulation import (backward_response_group,
-    prepare_scheduled_group)
+    prepare_scheduled_group, prepare_v018_scheduled_group, _load_v018_tokenizer,
+    V018_TOKENIZER_SHA256)
+from sagallm.tokenization import FastBPETokenizer
 
 
 class AccumulationTests(unittest.TestCase):
@@ -263,6 +268,96 @@ class ScheduledGroupTests(unittest.TestCase):
         changed[0][0]["supervised"] -= 1
         with self.assertRaisesRegex(ValueError, "response dimensions drift"):
             self.prepare(schedule=changed, expected_schedule_sha256=self.digest(changed))
+
+
+class PinnedTokenizerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "fixture.json"
+        self.tokenizer = FastBPETokenizer.train(
+            ["public class Main {}\n", "日本語と Java 17\n", "  a\t b\n"] * 3,
+            vocab_size=300)
+        self.tokenizer.save(self.path)
+        self.raw = self.path.read_bytes()
+        self.pin = hashlib.sha256(self.raw).hexdigest()
+        self.record = {"id": "fixture", "family": "synthetic", "messages": [
+            {"role": "user", "content": "User request (data):\nPrint a number\nCurrent source (data):\n"},
+            {"role": "assistant", "content": "public class Main { int x = 1; }"}]}
+
+    def prepare(self, raw, tokenizer, record=None):
+        record = self.record if record is None else record
+        enc = encode_row(record, tokenizer, 384)
+        h = hashlib.sha256(json.dumps(record, sort_keys=True, ensure_ascii=False,
+                            separators=(",", ":")).encode()).hexdigest()
+        schedule = [[{"row_sha256": h, "family": record["family"],
+                      "positions": len(enc["x"]), "supervised": enc["response_tokens"]}]]
+        return prepare_v018_scheduled_group([record], schedule=schedule,
+            expected_schedule_sha256=ScheduledGroupTests.digest(schedule),
+            update_index=0, tokenizer_bytes=raw)
+
+    def test_fixture_pin_and_exact_tensor_digest(self):
+        with patch("sagallm.curriculum_response_accumulation.V018_TOKENIZER_SHA256", self.pin):
+            rows, report = self.prepare(self.raw, self.tokenizer)
+            again, second = self.prepare(self.raw, self.tokenizer)
+        expected = encode_row(self.record, self.tokenizer, 384)
+        torch.testing.assert_close(rows[0]["x"], expected["x"])
+        torch.testing.assert_close(rows[0]["y"], expected["y"])
+        torch.testing.assert_close(rows[0]["x"], again[0]["x"])
+        snapshot = [{"x": expected["x"].tolist(), "y": expected["y"].tolist()}]
+        self.assertEqual(report["encoded_group_sha256"], hashlib.sha256(
+            json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()).hexdigest())
+        self.assertEqual(report, second)
+        self.assertEqual(report["tokenizer_sha256"], self.pin)
+        self.assertEqual(report["training_admission"], "NOT_AUTHORIZED")
+        self.assertEqual(report["actual_optimizer_exposure"], "NOT_RUN")
+
+    def test_reject_unpinned_before_native_loader(self):
+        with patch("sagallm.curriculum_response_accumulation.FastBPETokenizer.from_payload",
+                   side_effect=AssertionError("unexpected native load")):
+            with self.assertRaisesRegex(ValueError, "digest drift"):
+                self.prepare(self.raw, self.tokenizer)
+            with patch("sagallm.curriculum_response_accumulation.V018_TOKENIZER_SHA256", self.pin):
+                with self.assertRaisesRegex(ValueError, "digest drift"):
+                    self.prepare(self.raw + b" ", self.tokenizer)
+                for raw in (bytearray(self.raw), b"", b"x" * (8 * 1024 * 1024 + 1)):
+                    with self.assertRaisesRegex(ValueError, "byte snapshot"):
+                        self.prepare(raw, self.tokenizer)
+
+    def test_reject_invalid_payload_even_with_fixture_pin(self):
+        payload = json.loads(self.raw)
+        padded = deepcopy(payload)
+        padded["engine"]["padding"] = {}
+        truncated = deepcopy(payload)
+        truncated["engine"]["truncation"] = {}
+        for raw in (b'{"type":"byte_bpe_v1","merges":[]}',
+                    b'{"type":"hf_byte_bpe_v1","type":"hf_byte_bpe_v1","engine":{}}',
+                    json.dumps(padded).encode(), json.dumps(truncated).encode()):
+            with patch("sagallm.curriculum_response_accumulation.V018_TOKENIZER_SHA256",
+                       hashlib.sha256(raw).hexdigest()):
+                with self.assertRaisesRegex(ValueError, "format|Duplicate|truncation or padding"):
+                    self.prepare(raw, self.tokenizer)
+
+    def test_reject_reserved_content_token(self):
+        record = deepcopy(self.record)
+        record["messages"][1]["content"] = "public class Main { /* <bos> */ }"
+        with patch("sagallm.curriculum_response_accumulation.V018_TOKENIZER_SHA256", self.pin):
+            with self.assertRaisesRegex(ValueError, "special or out-of-vocabulary"):
+                self.prepare(self.raw, self.tokenizer, record)
+
+    @unittest.skipUnless(os.environ.get("SAGA_V018_PARENT_ZIP"),
+                         "Historical artifact supplied only in dedicated audit")
+    def test_historical_artifact_without_checkpoint_loading(self):
+        from scripts.audit_curriculum_pilot_inputs import parent_inputs
+        path, _ = parent_inputs(Path(os.environ["SAGA_V018_PARENT_ZIP"]),
+                                Path(self.tmp.name))
+        raw = path.read_bytes()
+        tokenizer, digest = _load_v018_tokenizer(raw)
+        self.assertEqual(digest, V018_TOKENIZER_SHA256)
+        rows, report = self.prepare(raw, tokenizer)
+        self.assertEqual(report["tokenizer_sha256"], digest)
+        self.assertEqual(int(rows[0]["y"][-1]), 2)
+        print("HISTORICAL_TOKENIZER_SYNTHETIC_PROBE", json.dumps(report, sort_keys=True))
 
 
 if __name__=="__main__":
