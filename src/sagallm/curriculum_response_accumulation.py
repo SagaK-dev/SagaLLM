@@ -13,6 +13,7 @@ import torch
 from torch.nn import functional as F
 
 from .java_instruction_sft import encode_row, pack
+from .tokenization import FastBPETokenizer
 
 MAX_ROWS = 6
 MAX_CONTEXT = 384
@@ -171,3 +172,90 @@ def prepare_scheduled_group(raw_rows, *, schedule, expected_schedule_sha256,
                      "row_sha256": [entry["row_sha256"] for entry in group],
                      "supervised_tokens": sum(entry["supervised"] for entry in group),
                      "sequence_positions": sum(entry["positions"] for entry in group)}
+
+
+# Historical v0.18 artifact 14743051466, run 44994208434.
+# Do not accept a caller-selected replacement pin or backend.
+V018_TOKENIZER_SHA256 = "186566808cb03e328cac9a6b7b384a8d0aefc54ccb83fbe97782a751726682fe"
+MAX_TOKENIZER_BYTES = 8 * 1024 * 1024
+EXPECTED_SPECIAL = {"<pad>": 0, "<bos>": 1, "<eos>": 2, "<unk>": 3}
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, "Duplicate tokenizer JSON key")
+        result[key] = value
+    return result
+
+
+def _invalid_json_constant(value):
+    raise ValueError("Invalid tokenizer JSON constant")
+
+
+def _load_v018_tokenizer(raw):
+    """Verify immutable bytes before parsing; no file reread or fallback."""
+    require(type(raw) is bytes and 0 < len(raw) <= MAX_TOKENIZER_BYTES,
+            "Invalid tokenizer byte snapshot")
+    digest = hashlib.sha256(raw).hexdigest()
+    require(digest == V018_TOKENIZER_SHA256, "Historical tokenizer digest drift")
+    payload = json.loads(raw.decode("utf-8"),
+                         object_pairs_hook=_unique_json_object,
+                         parse_constant=_invalid_json_constant)
+    require(type(payload) is dict and set(payload) == {"type", "engine"}
+            and payload["type"] == "hf_byte_bpe_v1"
+            and type(payload["engine"]) is dict,
+            "Unexpected historical tokenizer format")
+    engine = payload["engine"]
+    require(engine.get("truncation") is None and engine.get("padding") is None,
+            "Tokenizer truncation or padding configured")
+    tokenizer = FastBPETokenizer.from_payload(payload)
+    vocab = tokenizer.vocab_size
+    require(tokenizer.SPECIAL == EXPECTED_SPECIAL
+            and all(tokenizer.engine.token_to_id(k) == v
+                    for k, v in EXPECTED_SPECIAL.items())
+            and type(vocab) is int and 260 <= vocab <= 262144,
+            "Historical tokenizer special IDs or vocabulary drift")
+    # Smoke probes are not historical golden vectors and cannot prove
+    # equivalence for every input or across native library versions.
+    for probe in ("public class Main {}\n", "日本語と Java 17\n", "  a\t b\n"):
+        ids = tokenizer.encode(probe)
+        require(bool(ids) and all(type(i) is int and 4 <= i < vocab for i in ids)
+                and tokenizer.decode(ids) == probe, "Tokenizer probe drift")
+    return tokenizer, digest
+
+
+def prepare_v018_scheduled_group(raw_rows, *, schedule, expected_schedule_sha256,
+                                 update_index, tokenizer_bytes):
+    """Pinned-byte preparation only; does not authorize or perform training.
+
+    The caller still must verify the schedule's artifact/arm/seed provenance.
+    A freshly constructed native tokenizer is used internally and is not
+    returned. The digest covers the actual x/y tensors before any optimizer
+    or forward call; it is not proof of subsequent exposure.
+    """
+    from importlib.metadata import version
+
+    tokenizer, digest = _load_v018_tokenizer(tokenizer_bytes)
+    rows, report = prepare_scheduled_group(
+        raw_rows, schedule=schedule, expected_schedule_sha256=expected_schedule_sha256,
+        update_index=update_index, tokenizer=tokenizer, expected_eos_id=2)
+    vocab = tokenizer.vocab_size
+    encoded_snapshot = []
+    for row in rows:
+        x, y = row["x"], row["y"]
+        require(int(x[0]) == 1 and int(y[-1]) == 2
+                and bool(((x[1:] >= 4) & (x[1:] < vocab)).all())
+                and bool(((y[:-1] == -100) |
+                          ((y[:-1] >= 4) & (y[:-1] < vocab))).all()),
+                "Unexpected special or out-of-vocabulary token")
+        encoded_snapshot.append({"x": x.tolist(), "y": y.tolist()})
+    encoded_bytes = json.dumps(encoded_snapshot, sort_keys=True,
+                               separators=(",", ":")).encode("utf-8")
+    report.update({"tokenizer_sha256": digest, "tokenizer_format": "hf_byte_bpe_v1",
+                   "tokenizer_runtime_version": version("tokenizers"),
+                   "tokenizer_vocab_size": vocab, "eos_id": 2,
+                   "encoded_group_sha256": hashlib.sha256(encoded_bytes).hexdigest(),
+                   "actual_optimizer_exposure": "NOT_RUN",
+                   "training_admission": "NOT_AUTHORIZED"})
+    return rows, report

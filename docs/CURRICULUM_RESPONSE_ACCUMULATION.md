@@ -69,3 +69,40 @@ optimizer return and trace. Synthetic tests exercise identity, ordering,
 schedule pins, duplicate rows, count drift and EOS/shift tampering.
 No actual curriculum data, checkpoint, Java execution, training,
 evaluation, publication or promotion. Issue #22 stays open.
+
+
+## M2.7-d7: pinned historical tokenizer and encoded-group digest
+
+The new prepare_v018_scheduled_group wrapper accepts only immutable
+tokenizer bytes, up to 8 MiB, not a caller-supplied tokenizer object or
+caller-selected SHA-256. It compares the bytes to the fixed v0.18
+tokenizer digest (186566808cb03e328cac9a6b7b384a8d0aefc54ccb83fbe97782a751726682fe)
+before JSON parsing or native engine construction. It rejects duplicate
+JSON keys, a different backend, configured padding/truncation, wrong
+special token IDs, and failed synthetic UTF-8 roundtrip probes.
+The same byte snapshot is parsed in memory without rereading a path.
+
+The wrapper then invokes the d6 ordered-row preparation and verifies
+BOS, terminal EOS, no interior reserved IDs (including unknown/padding),
+and vocabulary bounds. The metadata includes the native package version,
+tokenizer digest, vocabulary size and SHA-256 of the ordered x/y arrays
+(compact sorted-key JSON, UTF-8, no trailing newline). The arrays and
+source text are not emitted in metadata. The digest records preparation,
+not actual training exposure or protection against subsequent mutation.
+
+The dedicated read-only audit downloads artifact 14743051466 of run
+44994208434 and invokes the existing parent archive/member/report
+verification. It loads only the tokenizer, uses a synthetic prompt,
+and never deserializes checkpoints. Archive unavailability or pin
+mismatch fails the dedicated audit; no replacement archive is accepted.
+Ordinary CPU CI exercises fixture-only cases and skips the historical
+archive test. The fixed production pin is overridden only inside
+synthetic unit tests, not via the public API.
+
+A byte pin and probes do not prove the historical native runtime is
+identical, nor validate every input's historical encoding. The observed
+native dependency version is logged, not asserted to be the original
+training environment. Schedule arm/seed provenance, exact optimizer
+exposure, authorization, rights and semantic review remain separate.
+No real curriculum training, model loading, Java execution, TEST scoring,
+publication or promotion. Issue #22 remains open.
