@@ -8,7 +8,6 @@ from sagallm.curriculum_response_accumulation import prepare_v018_scheduled_grou
 from sagallm.curriculum_update_trace import prepared_entry, plan_pin
 from sagallm.sft_lr_schedule import validate_schedule, step_lr
 from scripts import audit_curriculum_token_matched_control as matched
-from scripts import audit_curriculum_pilot_inputs as inputs
 from scripts import audit_curriculum_pilot_design as pilot
 from scripts import audit_curriculum_training_readiness as readiness
 from scripts import audit_v018_training as historical
@@ -123,22 +122,18 @@ def verify_trace_contract(contract, trace_events, *, expected_contract_sha256):
 
 def build(args):
     captured = {}
-    def collect(seed, arms, raw_index, raw):
+    def collect(seed, original_pin, arms, raw_index, raw):
         require(seed not in captured and set(arms) == set(ARMS), "Schedule capture drift")
-        captured[seed] = (arms, raw_index, raw)
+        captured[seed] = (original_pin, arms, raw_index, raw)
     replay = matched.build(args, collect=collect)
     verify_d3(args.matched, replay)
-    # The prior bound report is already replayed by d3. Reuse its pin for
-    # the flat original-control mapping via the existing verifier.
-    bound = inputs.build(args)
     require(list(captured) == list(pilot.SEEDS), "Captured seed coverage drift")
-    original = {r["seed"]:r["control_mapping_sha256"] for r in bound["prospective_schedules"]}
     contracts = []
     for source in replay["results"]:
         seed = source["seed"]
-        arms, raw_index, raw = captured[seed]
+        original_pin, arms, raw_index, raw = captured[seed]
         for arm in ARMS:
-            contracts.append(bind_arm(seed, arm, arms[arm], raw_index, raw, source, original[seed]))
+            contracts.append(bind_arm(seed, arm, arms[arm], raw_index, raw, source, original_pin))
     require(len(contracts)==9 and len({c["contract_sha256"] for c in contracts})==9,
             "Contract coverage drift")
     return {"schema": "sagallm-curriculum-execution-contract-v1",
