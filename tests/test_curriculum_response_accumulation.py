@@ -1,5 +1,7 @@
 """Only tiny random CPU models and synthetic token tensors are exercised."""
 from copy import deepcopy
+import hashlib
+import json
 import unittest
 from unittest.mock import patch
 
@@ -7,8 +9,9 @@ import torch
 
 from sagallm.config import ModelConfig
 from sagallm.model import SagaTransformer
-from sagallm.java_instruction_sft import pack
-from sagallm.curriculum_response_accumulation import backward_response_group
+from sagallm.java_instruction_sft import encode_row, pack
+from sagallm.curriculum_response_accumulation import (backward_response_group,
+    prepare_scheduled_group)
 
 
 class AccumulationTests(unittest.TestCase):
@@ -155,6 +158,111 @@ class AccumulationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"Nonfinite"):
                 backward_response_group(self.model,self.rows,expected_tokens=self.n)
         self.assertTrue(all(p.grad is None for p in self.model.parameters()))
+
+
+class SyntheticTokenizer:
+    SPECIAL = {"<bos>": 1, "<eos>": 2}
+
+    def encode(self, text):
+        return [3 + ord(c) % 29 for c in text]
+
+
+class ScheduledGroupTests(unittest.TestCase):
+    def setUp(self):
+        self.tokenizer = SyntheticTokenizer()
+        self.raw = [
+            {"id": str(i), "family": "synthetic",
+             "messages": [
+                 {"role": "user", "content":
+                  "User request (data):\nTask " + str(i) + "\nCurrent source (data):\n"},
+                 {"role": "assistant", "content": "public class Main { int x = " + str(i) + "; }"}]}
+            for i in range(3)]
+        self.schedule = [[self.measure(r) for r in self.raw[:2]],
+                         [self.measure(self.raw[2])]]
+        self.pin = self.digest(self.schedule)
+
+    @staticmethod
+    def digest(schedule):
+        return hashlib.sha256((json.dumps(schedule, sort_keys=True, indent=2)
+                               + "\n").encode("utf-8")).hexdigest()
+
+    def measure(self, raw):
+        enc = encode_row(raw, self.tokenizer, 384)
+        return {"row_sha256": hashlib.sha256(json.dumps(raw, sort_keys=True,
+                 ensure_ascii=False, separators=(",", ":")).encode()).hexdigest(),
+                "family": raw["family"], "positions": len(enc["x"]),
+                "supervised": enc["response_tokens"]}
+
+    def prepare(self, rows=None, **kwargs):
+        options = dict(schedule=self.schedule, expected_schedule_sha256=self.pin,
+                       update_index=0, tokenizer=self.tokenizer, expected_eos_id=2)
+        options.update(kwargs)
+        return prepare_scheduled_group(self.raw[:2] if rows is None else rows,
+                                       **options)
+
+    def test_ordered_reencoding_and_metadata(self):
+        rows, report = self.prepare()
+        self.assertEqual(report["row_sha256"],
+                         [x["row_sha256"] for x in self.schedule[0]])
+        self.assertEqual(report["supervised_tokens"],
+                         sum(r["response_tokens"] for r in rows))
+        self.assertEqual(report["schedule_sha256"], self.pin)
+        for raw, row in zip(self.raw, rows):
+            expected = encode_row(raw, self.tokenizer, 384)
+            self.assertEqual(set(row), {"x", "y", "response_tokens"})
+            torch.testing.assert_close(row["x"], expected["x"])
+            torch.testing.assert_close(row["y"], expected["y"])
+            self.assertEqual(int(row["y"][-1]), 2)
+        _, second = self.prepare(self.raw[2:], update_index=1)
+        self.assertEqual(second["update_index"], 1)
+
+    def test_same_length_source_mutation_and_reordering(self):
+        rows = deepcopy(self.raw[:2])
+        rows[0]["messages"][1]["content"] = rows[0]["messages"][1]["content"].replace("0", "9")
+        self.assertEqual(self.measure(rows[0])["supervised"], self.schedule[0][0]["supervised"])
+        for changed in (rows, list(reversed(self.raw[:2])), [self.raw[0], self.raw[0]]):
+            with self.assertRaisesRegex(ValueError, "identity drift"):
+                self.prepare(changed)
+
+    def test_schedule_pin_and_update_index(self):
+        changed = deepcopy(self.schedule)
+        changed.reverse()
+        with self.assertRaisesRegex(ValueError, "Schedule digest drift"):
+            self.prepare(schedule=changed)
+        for index in (-1, 2, True):
+            with self.assertRaisesRegex(ValueError, "update index"):
+                self.prepare(update_index=index)
+        with self.assertRaisesRegex(ValueError, "row count drift"):
+            self.prepare(self.raw[2:])
+
+    def test_duplicate_across_groups_even_with_recomputed_pin(self):
+        changed = deepcopy(self.schedule)
+        changed[1] = [changed[0][0]]
+        with self.assertRaisesRegex(ValueError, "repeated scheduled row"):
+            self.prepare(schedule=changed, expected_schedule_sha256=self.digest(changed))
+
+    def test_eos_and_shifted_label_tampering(self):
+        for kind in ("terminal", "interior", "shift"):
+            def altered(raw, tokenizer, context):
+                row = encode_row(raw, tokenizer, context)
+                if kind == "terminal":
+                    row["y"][-1] = 3
+                elif kind == "interior":
+                    row["x"][0] = 2
+                else:
+                    row["y"][-2] = (int(row["x"][-1]) + 1) % 32
+                return row
+            with patch("sagallm.curriculum_response_accumulation.encode_row", side_effect=altered):
+                with self.assertRaisesRegex(ValueError, "EOS integrity|shifted label"):
+                    self.prepare()
+        with self.assertRaisesRegex(ValueError, "Tokenizer EOS drift"):
+            self.prepare(expected_eos_id=3)
+
+    def test_recomputed_pin_does_not_bypass_dimension_checks(self):
+        changed = deepcopy(self.schedule)
+        changed[0][0]["supervised"] -= 1
+        with self.assertRaisesRegex(ValueError, "response dimensions drift"):
+            self.prepare(schedule=changed, expected_schedule_sha256=self.digest(changed))
 
 
 if __name__=="__main__":
