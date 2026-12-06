@@ -74,7 +74,7 @@ def group_metrics(groups):
             "family_count":len({r["family"] for r in flat})}
 
 
-def alternative(pool, control, candidates, abstract, observed):
+def alternative(pool, control, candidates, abstract, observed, *, collect=None):
     require(len({r["row_sha256"] for r in pool})==len(pool), "Duplicate pool identity")
     require(pilot.digest(control)==observed["control_mapping_sha256"],
             "Prior control mapping drift")
@@ -121,6 +121,10 @@ def alternative(pool, control, candidates, abstract, observed):
     require(m["unique_rows"]==m["rows"] and t["unique_rows"]==t["rows"]
             and m["supervised_tokens"]==t["supervised_tokens"]
             and m["updates"]==t["updates"]==64,"Schedule accounting drift")
+    if collect is not None:
+        collect(abstract["seed"], {"canonical_only_control": control_groups,
+            "canonical_with_replacement_treatment": treatment_groups,
+            "token_matched_control": matched_groups})
     return {"seed":abstract["seed"],"status":"EXACT_UPDATE_WISE_TOKEN_WITNESS",
             "original_control":c,"treatment":t,"token_matched_control":m,
             "matched_control_mapping_sha256":pilot.digest(matched_groups),
@@ -132,7 +136,7 @@ def alternative(pool, control, candidates, abstract, observed):
             "actual_optimizer_exposure":"NOT_RUN"}
 
 
-def build(args):
+def build(args, *, collect=None):
     previous=budget.build(args)
     pin=(ARTIFACT,1317,ZIP,{"curriculum-token-budget.json":
         (len(pilot.serialized(previous)),REPORT)})
@@ -156,7 +160,19 @@ def build(args):
         require((data/"manifest.json").read_bytes()==manifest,"Manifest drift")
         rows=[json.loads(line) for line in (data/"train.jsonl").read_text(encoding="utf8").splitlines()]
         pool=[inputs.measure(r,tokenizer) for r in rows]
-        candidates={h:inputs.measure(r,tokenizer) for h,r in inputs.reconstruct_candidates(inv).items()}
+        candidate_raw=inputs.reconstruct_candidates(inv)
+        candidates={h:inputs.measure(r,tokenizer) for h,r in candidate_raw.items()}
+        if collect is not None:
+            raw_index={inputs.row_hash(r):r for r in rows}
+            require(len(raw_index)==len(rows) and not set(raw_index)&set(candidate_raw),
+                    "Raw row identity collision")
+            raw_index.update(candidate_raw)
+            def capture(seed, arms):
+                selected={r["row_sha256"]:raw_index[r["row_sha256"]]
+                          for groups in arms.values() for g in groups for r in g}
+                collect(seed, arms, selected, tok.read_bytes())
+        else:
+            capture=None
         require(len(pool)==17080 and len(candidates)==16
                 and sum(r["supervised"] for r in candidates.values())==previous["candidate_response_tokens_total"],
                 "Pool or candidate coverage drift")
@@ -164,7 +180,7 @@ def build(args):
         for abstract,observed in zip(design["design"]["plans"],bound["prospective_schedules"]):
             require(abstract["seed"]==observed["seed"],"Seed binding drift")
             control=[pool[i] for i in interleaved_order(rows,abstract["seed"])[:pilot.SLOTS]]
-            results.append(alternative(pool,control,candidates,abstract,observed))
+            results.append(alternative(pool,control,candidates,abstract,observed,collect=capture))
     return {"schema":"sagallm-curriculum-token-matched-control-v1",
             "status":"PROSPECTIVE_ALTERNATIVE_ONLY_BLOCKED",
             "source_artifact_id":ARTIFACT,"source_run_id":RUN,"source_zip_sha256":ZIP,
