@@ -144,11 +144,17 @@ def replay(events, plan, *, contract_sha256=None, expected_lrs=None, runtime_sha
                             for k in ("loss", "clip_norm")), "Backward observation drift")
             backward = event
         elif kind == "optimizer_returned":
+            keys = {"backward_sha256", "optimizer_returns", "adamw_step"}
+            if runtime_sha256 is not None:
+                keys |= {"model_state_sha256", "optimizer_state_sha256"}
             require(pending is not None and backward is not None
-                    and type(p) is dict and set(p) == {"backward_sha256", "optimizer_returns", "adamw_step"}
+                    and type(p) is dict and set(p) == keys
                     and p["backward_sha256"] == backward["event_sha256"]
                     and integer(p["optimizer_returns"], completed+1, completed+1)
                     and integer(p["adamw_step"], completed+1, completed+1), "Unmatched optimizer return")
+            if runtime_sha256 is not None:
+                require(is_sha(p["model_state_sha256"]) and is_sha(p["optimizer_state_sha256"]),
+                        "Runtime state digest drift")
             entry = plan[completed]
             counts["rows"] += len(entry["row_sha256"])
             counts["supervised_tokens"] += entry["supervised_tokens"]
@@ -296,11 +302,10 @@ def traced_update(model, optimizer, trace, rows, row_hashes, *, runtime_guard=No
         stage = "OPTIMIZER_OUTCOME_UNCERTAIN"
         optimizer.step()
         check_adamw_steps(optimizer, params, index+1)
-        if runtime_guard is not None:
-            runtime_guard.returned(model,optimizer,index)
+        receipt = runtime_guard.returned(model,optimizer,index) if runtime_guard is not None else {}
         return trace.append("optimizer_returned", {
             "backward_sha256": trace.events[-1]["event_sha256"],
-            "optimizer_returns": index+1, "adamw_step": index+1})
+            "optimizer_returns": index+1, "adamw_step": index+1, **receipt})
     except BaseException:
         if runtime_guard is not None:
             runtime_guard.poisoned = True
