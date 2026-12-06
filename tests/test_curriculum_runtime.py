@@ -76,6 +76,8 @@ class RuntimeTests(unittest.TestCase):
         with self.trace() as trace:
             result=traced_update(self.model,self.opt,trace,self.rows,self.hashes,runtime_guard=guard)
             self.assertEqual(result["optimizer_returns"],1)
+            self.assertEqual(trace.events[-1]["payload"]["model_state_sha256"],guard.state_sha256)
+            self.assertEqual(trace.events[-1]["payload"]["optimizer_state_sha256"],guard.optimizer_sha256)
             trace.stop()
         self.assertEqual(guard.next_update,1)
         self.assertNotEqual(guard.state_sha256,self.profile["initial_model"]["state_sha256"])
@@ -129,6 +131,23 @@ class RuntimeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,"Model state drift"):
                     traced_update(self.model,self.opt,trace,self.rows,self.hashes,runtime_guard=guard)
             self.assertEqual(len(trace.events),1)
+
+    def test_moment_mutation_between_updates_rejected(self):
+        entry,_=prepared_entry(self.rows,["b"*64],4)
+        self.contract["trace_plan"].append(entry)
+        self.contract["per_update_lr"].append(0.00004)
+        self.contract["contract_sha256"]=contract_digest(self.contract)
+        self.profile["contract_sha256"]=self.contract["contract_sha256"]
+        self.pin=profile_pin(self.profile)
+        guard=self.guard()
+        with self.trace() as trace:
+            traced_update(self.model,self.opt,trace,self.rows,self.hashes,runtime_guard=guard)
+            with torch.no_grad():
+                self.opt.state[next(self.model.parameters())]["exp_avg"].view(-1)[0]+=1
+            with patch.object(self.model,"forward",side_effect=AssertionError("unexpected forward")):
+                with self.assertRaisesRegex(ValueError,"moment state drift"):
+                    traced_update(self.model,self.opt,trace,self.rows,["b"*64],runtime_guard=guard)
+            self.assertEqual(trace.stop()["optimizer_returns"],1)
 
     def test_optimizer_mutation_after_forward_rejected_before_step(self):
         guard=self.guard()
