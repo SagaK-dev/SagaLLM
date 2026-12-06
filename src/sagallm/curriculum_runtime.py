@@ -184,11 +184,14 @@ class RuntimeGuard:
                 and not torch.is_autocast_enabled("cpu"), "Runtime environment drift")
         check_optimizer(model,optimizer,self.contract["optimizer"],
                         self.contract["per_update_lr"][index],fresh=(index==0 and before_forward))
+        require(current_rng()==self.profile["rng"], "Runtime RNG drift")
+        actual=model_snapshot(model)
+        require(all(actual[k]==self.profile["initial_model"][k]
+                    for k in ("config","parameter_count","topology_sha256")),
+                "Runtime model topology drift")
         if before_forward:
-            require(model_snapshot(model)["state_sha256"]==self.state_sha256,
+            require(actual["state_sha256"]==self.state_sha256,
                     "Model state drift between updates")
-            if index==0:
-                require(current_rng()==self.profile["rng"], "Initial RNG drift")
 
     def returned(self, model, optimizer, index):
         self.check(model,optimizer,index,before_forward=False)
