@@ -96,9 +96,14 @@ def valid_batches(batches, entry):
             "Microbatch accounting drift")
 
 
-def replay(events, plan):
+def replay(events, plan, *, contract_sha256=None, expected_lrs=None):
     """Validate transition order and re-count only completed optimizer returns."""
     pin = plan_pin(plan)
+    require((contract_sha256 is None and expected_lrs is None) or
+            (is_sha(contract_sha256) and type(expected_lrs) is list
+             and len(expected_lrs) == len(plan)
+             and all(type(v) is float and math.isfinite(v) and v > 0 for v in expected_lrs)),
+            "Invalid contract binding")
     tip, pending, backward, completed, final = ZERO, None, None, 0, None
     counts = {"rows": 0, "supervised_tokens": 0, "microbatches": 0, "padded_positions": 0}
     require(1 <= len(events) <= 3*MAX_UPDATES+2, "Trace event bound")
@@ -111,8 +116,10 @@ def replay(events, plan):
         require(digest(canonical(body)) == event["event_sha256"], "Trace hash drift")
         kind, p = event["kind"], event["payload"]
         if seq == 0:
-            require(kind == "header" and p == {"schema": SCHEMA, "plan_sha256": pin,
-                "training_admission": "NOT_AUTHORIZED"}, "Trace header drift")
+            header = {"schema": SCHEMA, "plan_sha256": pin, "training_admission": "NOT_AUTHORIZED"}
+            if contract_sha256 is not None:
+                header["contract_sha256"] = contract_sha256
+            require(kind == "header" and p == header, "Trace header drift")
         elif kind == "intent":
             require(pending is None and completed < len(plan)
                     and type(p) is dict and set(p) == {"update", "entry", "packed", "lr"}
@@ -120,6 +127,8 @@ def replay(events, plan):
                     and canonical(p["entry"]) == canonical(plan[completed])
                     and type(p["lr"]) is float and math.isfinite(p["lr"]) and p["lr"] > 0,
                     "Unexpected update intent")
+            if expected_lrs is not None:
+                require(p["lr"] == expected_lrs[completed], "Contract learning rate drift")
             valid_batches(p["packed"], plan[completed])
             pending = event
         elif kind == "backward":
@@ -165,15 +174,19 @@ def replay(events, plan):
 
 
 class CurriculumUpdateTrace:
-    def __init__(self, path, plan):
+    def __init__(self, path, plan, *, contract_sha256=None, expected_lrs=None):
         self.plan = deepcopy(plan)
         pin = plan_pin(self.plan)
+        self.contract_sha256 = contract_sha256
+        self.expected_lrs = deepcopy(expected_lrs)
         self.events = []
         self.poisoned = False
         self.handle = Path(path).open("xb")
         try:
-            self.append("header", {"schema": SCHEMA, "plan_sha256": pin,
-                                  "training_admission": "NOT_AUTHORIZED"})
+            header = {"schema": SCHEMA, "plan_sha256": pin, "training_admission": "NOT_AUTHORIZED"}
+            if contract_sha256 is not None:
+                header["contract_sha256"] = contract_sha256
+            self.append("header", header)
         except BaseException:
             self.handle.close()
             raise
@@ -190,7 +203,8 @@ class CurriculumUpdateTrace:
                 self.events[-1]["event_sha256"] if self.events else ZERO,
                 "kind": kind, "payload": deepcopy(payload)}
         event = {**body, "event_sha256": digest(canonical(body))}
-        summary = replay(self.events+[event], self.plan)
+        summary = replay(self.events+[event], self.plan, contract_sha256=self.contract_sha256,
+                         expected_lrs=self.expected_lrs)
         raw = canonical(event)+b"\n"
         require(self.handle.tell()+len(raw) <= MAX_BYTES, "Trace size bound")
         try:
@@ -204,7 +218,8 @@ class CurriculumUpdateTrace:
         return summary
 
     def stop(self):
-        state = replay(self.events, self.plan)
+        state = replay(self.events, self.plan, contract_sha256=self.contract_sha256,
+                       expected_lrs=self.expected_lrs)
         require(state["pending_update"] is None, "Cannot stop unresolved update")
         reason = "PLAN_COMPLETE" if state["optimizer_returns"] == len(self.plan) else "EARLY_STOP"
         return self.append("stop", {"reason": reason,
@@ -223,7 +238,8 @@ def check_adamw_steps(optimizer, params, expected):
 
 def traced_update(model, optimizer, trace, rows, row_hashes):
     """Internal prospective adapter: no admission, checkpoint or dataset loading."""
-    state = replay(trace.events, trace.plan)
+    state = replay(trace.events, trace.plan, contract_sha256=trace.contract_sha256,
+                   expected_lrs=trace.expected_lrs)
     index = state["optimizer_returns"]
     require(not trace.poisoned and state["stop_reason"] is None
             and state["pending_update"] is None and index < len(trace.plan),
@@ -276,7 +292,7 @@ def traced_update(model, optimizer, trace, rows, row_hashes):
         raise
 
 
-def verify_trace(path, plan, *, expected_sha256=None):
+def verify_trace(path, plan, *, expected_sha256=None, contract_sha256=None, expected_lrs=None):
     p = Path(path)
     require(p.is_file() and not p.is_symlink() and 0<p.stat().st_size<=MAX_BYTES,
             "Unsafe trace path")
@@ -290,4 +306,5 @@ def verify_trace(path, plan, *, expected_sha256=None):
         obj = json.loads(line)
         require(line == canonical(obj), "Noncanonical trace line")
         events.append(obj)
-    return {**replay(events, plan), "trace_sha256": sha}
+    return {**replay(events, plan, contract_sha256=contract_sha256,
+                     expected_lrs=expected_lrs), "trace_sha256": sha}
