@@ -95,7 +95,7 @@ def bind_arm(seed, arm, groups, raw_index, tokenizer_bytes, source, original_pin
     return {**contract, "contract_sha256": pilot.digest(contract)}
 
 
-def verify_trace_contract(contract, trace_events, *, expected_contract_sha256):
+def verify_trace_contract(contract, trace_events, *, expected_contract_sha256, runtime_sha256=None):
     """Validate trace against an independently pinned prospective contract.
 
     Does not authenticate the trace writer, initial weights, seed application,
@@ -112,7 +112,8 @@ def verify_trace_contract(contract, trace_events, *, expected_contract_sha256):
             and contract["per_update_lr"] == [step_lr(LR,pilot.STEPS,i+1) for i in range(pilot.STEPS)],
             "Execution contract settings drift")
     result = replay(trace_events, contract["trace_plan"],
-                    contract_sha256=expected_contract_sha256, expected_lrs=contract["per_update_lr"])
+                    contract_sha256=expected_contract_sha256, expected_lrs=contract["per_update_lr"],
+                    runtime_sha256=runtime_sha256)
     for e in trace_events:
         if e["kind"] == "intent":
             p = e["payload"]
