@@ -132,8 +132,10 @@ def replay(events, plan):
             backward = event
         elif kind == "optimizer_returned":
             require(pending is not None and backward is not None
-                    and p == {"backward_sha256": backward["event_sha256"],
-                              "optimizer_returns": completed+1}, "Unmatched optimizer return")
+                    and type(p) is dict and set(p) == {"backward_sha256", "optimizer_returns", "adamw_step"}
+                    and p["backward_sha256"] == backward["event_sha256"]
+                    and integer(p["optimizer_returns"], completed+1, completed+1)
+                    and integer(p["adamw_step"], completed+1, completed+1), "Unmatched optimizer return")
             entry = plan[completed]
             counts["rows"] += len(entry["row_sha256"])
             counts["supervised_tokens"] += entry["supervised_tokens"]
@@ -209,6 +211,16 @@ class CurriculumUpdateTrace:
                                     "optimizer_returns": state["optimizer_returns"]})
 
 
+def check_adamw_steps(optimizer, params, expected):
+    for param in params:
+        state = optimizer.state.get(param, {})
+        if expected == 0 and not state:
+            continue
+        step = state.get("step")
+        require(isinstance(step, torch.Tensor) and step.numel() == 1
+                and float(step) == expected, "AdamW step counter drift")
+
+
 def traced_update(model, optimizer, trace, rows, row_hashes):
     """Internal prospective adapter: no admission, checkpoint or dataset loading."""
     state = replay(trace.events, trace.plan)
@@ -225,6 +237,8 @@ def traced_update(model, optimizer, trace, rows, row_hashes):
     actual = optimizer.param_groups[0]["params"]
     require(len(params) == len(actual) and {id(p) for p in params} == {id(p) for p in actual},
             "Optimizer parameter binding drift")
+    require(params and all(p.requires_grad for p in params), "Expected trainable parameters")
+    check_adamw_steps(optimizer, params, index)
     lr = optimizer.param_groups[0]["lr"]
     trace.append("intent", {"update": index, "entry": entry, "packed": predicted, "lr": lr})
     intent = trace.events[-1]["event_sha256"]
@@ -245,10 +259,13 @@ def traced_update(model, optimizer, trace, rows, row_hashes):
         norm = torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
         trace.append("backward", {"intent_sha256": intent, "packed": observed,
             "loss": result["response_loss"], "clip_norm": float(norm)})
+        require(optimizer.param_groups[0]["lr"] == lr, "Optimizer LR drift before step")
         stage = "OPTIMIZER_OUTCOME_UNCERTAIN"
         optimizer.step()
+        check_adamw_steps(optimizer, params, index+1)
         return trace.append("optimizer_returned", {
-            "backward_sha256": trace.events[-1]["event_sha256"], "optimizer_returns": index+1})
+            "backward_sha256": trace.events[-1]["event_sha256"],
+            "optimizer_returns": index+1, "adamw_step": index+1})
     except BaseException:
         if not trace.poisoned:
             try:
