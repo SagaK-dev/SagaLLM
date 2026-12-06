@@ -173,6 +173,7 @@ class RuntimeGuard:
                                "scope"}
                 and profile["schema"]==SCHEMA and profile["contract_sha256"]==expected_contract_sha256
                 and profile["scope"]=="SYNTHETIC_ONLY"
+                and contract["arm"]=="synthetic" and "parent_checkpoint_sha256" not in contract
                 and contract["training_admission"]=="NOT_AUTHORIZED"
                 and contract["device"]=="cpu" and contract["dtype"]=="float32",
                 "Runtime profile scope drift")
@@ -188,7 +189,11 @@ class RuntimeGuard:
                 model.config.max_position_embeddings==contract["context"] and
                 model.config.vocab_size==contract["tokenizer_vocab_size"],
                 "Initial model state/configuration drift")
-        require(len(contract["per_update_lr"])==len(contract["trace_plan"]),
+        from .curriculum_update_trace import plan_pin
+        plan_pin(contract["trace_plan"])
+        require(type(contract["per_update_lr"]) is list and
+                len(contract["per_update_lr"])==len(contract["trace_plan"])
+                and all(type(v) is float and 0<v<=0.001 for v in contract["per_update_lr"]),
                 "Runtime LR coverage drift")
         opts=check_optimizer(model,optimizer,contract["optimizer"],
                              contract["per_update_lr"][0],fresh=True)
