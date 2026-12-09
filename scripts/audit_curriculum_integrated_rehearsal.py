@@ -8,6 +8,7 @@ from copy import deepcopy
 import math
 from pathlib import Path
 import random
+import shutil
 import tempfile
 
 import torch
@@ -154,10 +155,10 @@ def run_once(seed, path):
              "final_check_membership_sha256":digest(canonical([h for _,h in final])),
              "validation":records,"selected":chosen,
              "last_model_sha256":guard.state_sha256,"last_optimizer_sha256":guard.optimizer_sha256}
-    return summary,snapshots[chosen["update"]]
+    return summary,snapshots[chosen["update"]],{"contract":contract,"profile":profile}
 
 
-def build():
+def build(trace_dir=None):
     torch.use_deterministic_algorithms(True)
     torch.set_float32_matmul_precision("highest")
     torch.set_default_dtype(torch.float32)
@@ -165,14 +166,18 @@ def build():
     with tempfile.TemporaryDirectory() as tmp:
         root=Path(tmp)
         for seed in SEEDS:
-            a,weights_a=run_once(seed,root/f"{seed}-a.jsonl")
-            b,weights_b=run_once(seed,root/f"{seed}-b.jsonl")
-            require(a==b and (root/f"{seed}-a.jsonl").read_bytes()==
+            a,weights_a,binding_a=run_once(seed,root/f"{seed}-a.jsonl")
+            b,weights_b,binding_b=run_once(seed,root/f"{seed}-b.jsonl")
+            require(a==b and binding_a==binding_b and (root/f"{seed}-a.jsonl").read_bytes()==
                     (root/f"{seed}-b.jsonl").read_bytes(),
                     "Same-process synthetic replay drift")
             require(all(torch.equal(weights_a[k],weights_b[k]) for k in weights_a),
                     "Selected synthetic weights drift")
+            (root/f"{seed}-binding.json").write_bytes(serialized(binding_a))
+            a["binding_sha256"]=digest(serialized(binding_a))
             results.append((a,weights_a))
+        if trace_dir is not None:
+            shutil.copytree(root,trace_dir)
     # Only after all selections are frozen, score synthetic final rows.
     final_rows=[r for r,_ in evaluation_rows("synthetic-final-check")]
     for result,weights in results:
@@ -194,9 +199,11 @@ def build():
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--output",type=Path,required=True)
+    p.add_argument("--trace-dir",type=Path)
     a=p.parse_args()
     require(not a.output.exists(),"Output already exists")
-    report=build()
+    require(a.trace_dir is None or not a.trace_dir.exists(),"Trace directory already exists")
+    report=build(a.trace_dir)
     with a.output.open("xb") as f:f.write(serialized(report))
     print("Synthetic optimizer returns:",report["synthetic_optimizer_returns"])
 
