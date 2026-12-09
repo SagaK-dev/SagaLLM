@@ -30,10 +30,19 @@ def inventory(root):
         require(p.is_file() and not p.is_symlink() and p.suffix==".whl"
                 and 0<p.stat().st_size<=1024**3,"Unexpected wheelhouse member")
         with zipfile.ZipFile(p) as z:
-            names=[n for n in z.namelist() if n.endswith(".dist-info/METADATA")]
-            require(len(names)==1 and z.getinfo(names[0]).file_size<=2*1024*1024,
-                    "Invalid wheel metadata")
+            # A wheel can contain nested vendored dist-info directories.
+            # Only the distribution metadata at the archive root is authoritative.
+            names=[n for n in z.namelist() if n.count("/")==1 and n.endswith(".dist-info/METADATA")]
+            require(len(names)==1 and 0<z.getinfo(names[0]).file_size<=2*1024*1024,
+                    "Invalid root wheel metadata: "+p.name)
             m=email.message_from_bytes(z.read(names[0]))
+            require(len(m.get_all("Name",[]))==len(m.get_all("Version",[]))==1,
+                    "Missing or repeated wheel identity: "+p.name)
+            # Wheel filename distribution and version precede the tags.
+            parts=p.stem.split("-")
+            require(len(parts) in (5,6) and names[0]==parts[0]+"-"+parts[1]+".dist-info/METADATA"
+                    and normalize(m["Name"])==normalize(parts[0])
+                    and m["Version"]==parts[1], "Wheel filename/metadata drift: "+p.name)
         name=normalize(m["Name"])
         version=m["Version"]
         require(re.fullmatch(r"[a-z0-9-]+",name) and re.fullmatch(r"[A-Za-z0-9.+!_-]+",version)
