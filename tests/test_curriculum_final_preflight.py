@@ -103,6 +103,8 @@ class PreflightTests(unittest.TestCase):
             p=Path(tmp)/"sample-1.0-py3-none-any.whl"
             with zipfile.ZipFile(p,"w") as z:
                 z.writestr("sample-1.0.dist-info/METADATA","Name: Sample\nVersion: 1.0\n")
+                z.writestr("sample/_vendor/dependency-2.0.dist-info/METADATA",
+                           "Name: Dependency\nVersion: 2.0\n")
             entries=wheels.inventory(Path(tmp))
             self.assertEqual(entries[0]["name"],"sample")
             self.assertIn(entries[0]["sha256"],wheels.lock_text(entries))
@@ -111,6 +113,19 @@ class PreflightTests(unittest.TestCase):
             self.assertNotEqual(wheels.inventory(Path(tmp))[0]["sha256"],old)
             (Path(tmp)/"unexpected.txt").write_text("x")
             with self.assertRaisesRegex(ValueError,"Unexpected wheelhouse"):
+                wheels.inventory(Path(tmp))
+
+    def test_wheel_root_metadata_conflict_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/"sample-1.0-py3-none-any.whl"
+            with zipfile.ZipFile(p,"w") as z:
+                z.writestr("sample-1.0.dist-info/METADATA","Name: Sample\nVersion: 1.0\n")
+                z.writestr("other-1.0.dist-info/METADATA","Name: Other\nVersion: 1.0\n")
+            with self.assertRaisesRegex(ValueError,"Invalid root wheel metadata"):
+                wheels.inventory(Path(tmp))
+            with zipfile.ZipFile(p,"w") as z:
+                z.writestr("sample-1.0.dist-info/METADATA","Name: Other\nVersion: 1.0\n")
+            with self.assertRaisesRegex(ValueError,"filename/metadata drift"):
                 wheels.inventory(Path(tmp))
 
 
