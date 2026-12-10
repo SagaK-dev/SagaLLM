@@ -15,8 +15,8 @@ from scripts import audit_curriculum_wheel_lock as wheels
 def prepare(archive,wheelhouse,output):
     f4.require(sys.version_info[:3]==(3,11,18) and sys.platform=="linux",
                "Python 3.11.18 on Linux required")
-    archive=Path(archive).resolve()
-    wheelhouse=Path(wheelhouse).resolve()
+    archive=Path(archive).absolute()
+    wheelhouse=Path(wheelhouse).absolute()
     output=Path(output).absolute()
     data=f4.read_bundle(archive)
     entries=wheels.inventory(wheelhouse)
@@ -45,6 +45,8 @@ def prepare(archive,wheelhouse,output):
     subprocess.run([py,"-m","scripts.audit_curriculum_wheel_lock","--wheelhouse",str(wheelhouse),
                     "--lock",str(pins/"requirements.lock"),"--manifest",str(pins/"wheels.json"),
                     "--verify"],cwd=root,env=env,check=True)
+    installed=subprocess.check_output([py,"-m","pip","freeze","--all"],cwd=root,env=env)
+    f4.require(installed==data["installed.txt"],"Archived installed distribution listing drift")
     raw=subprocess.check_output([py,"-m","sagallm.curriculum_platform_lock"],cwd=root,env=env,timeout=180)
     f4.require(0<len(raw)<=1024*1024 and raw.endswith(b"\n"),"Platform report size/format")
     (output/"platform-candidate.json").write_bytes(raw)
