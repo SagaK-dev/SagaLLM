@@ -1,0 +1,129 @@
+name: SagaLLM curriculum runtime admission preflight
+on:
+  pull_request:
+    paths:
+      - 'scripts/audit_curriculum_*.py'
+      - 'src/sagallm/curriculum_*.py'
+      - 'src/sagallm/model.py'
+      - 'src/sagallm/config.py'
+      - 'src/sagallm/exposure_trace.py'
+      - 'src/sagallm/java_instruction_sft.py'
+      - 'src/sagallm/java_curriculum_*.py'
+      - 'tests/test_curriculum_training_grant.py'
+      - 'docs/CURRICULUM_RUNTIME_ADMISSION.md'
+      - '.github/workflows/audit-curriculum-runtime-admission.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  observe:
+    if: github.repository == 'SagaK-dev/SagaLLM' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [a, b]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      PYTHONPATH: src
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      PYTHONHASHSEED: '0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11.18'
+      - name: Fetch pinned prior evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/f8-inputs" f8-preflight
+          for spec in f4:16259381542 f5:16259184406 f7:16379798660 success:16379193500 contracts:15970118410 refinement:15288796645 parent:14743051466; do
+            gh api "repos/SagaK-dev/SagaLLM/actions/artifacts/${spec#*:}/zip" > "$RUNNER_TEMP/f8-inputs/${spec%:*}.zip"
+          done
+          unset GH_TOKEN GITHUB_TOKEN
+          python -m scripts.audit_curriculum_f5_evidence extract --archive "$RUNNER_TEMP/f8-inputs/f4.zip" --output "$RUNNER_TEMP/f8-pins"
+      - name: Install archived exact wheels
+        run: |
+          set -euo pipefail
+          pins="$RUNNER_TEMP/f8-pins"
+          mkdir "$RUNNER_TEMP/f8-wheels"
+          python -m pip download --only-binary=:all: --require-hashes --no-deps --dest "$RUNNER_TEMP/f8-wheels" --index-url https://download.pytorch.org/whl/cpu -r "$pins/torch.lock"
+          python -m pip download --only-binary=:all: --require-hashes --no-deps --dest "$RUNNER_TEMP/f8-wheels" --index-url https://pypi.org/simple -r "$pins/pypi.lock"
+          python -m venv "$RUNNER_TEMP/f8-venv"
+          py="$RUNNER_TEMP/f8-venv/bin/python"
+          "$py" -m pip install --no-index --find-links "$RUNNER_TEMP/f8-wheels" --require-hashes --no-deps -r "$pins/requirements.lock"
+          "$py" -m pip check
+          "$py" -m scripts.audit_curriculum_wheel_lock --wheelhouse "$RUNNER_TEMP/f8-wheels" --lock "$pins/requirements.lock" --manifest "$pins/wheels.json" --verify
+      - name: Verify production guard and local reservation without training
+        run: |
+          set -euo pipefail
+          py="$RUNNER_TEMP/f8-venv/bin/python"
+          inputs="$RUNNER_TEMP/f8-inputs"
+          "$py" -m scripts.audit_curriculum_production_runtime --rehearsal "$inputs/f5.zip" --contracts "$inputs/contracts.zip" --refinement "$inputs/refinement.zip" --parent "$inputs/parent.zip" --f7 "$inputs/f7.zip" --f6-success "$inputs/success.zip" --output f8-preflight/runtime.json
+          for test in test_curriculum_training_grant.py test_curriculum_pilot_engine.py; do
+            "$py" -m unittest discover -s tests -p "$test" -v
+          done
+      - name: Factorial first-update tests and candidate 64-update repetitions
+        run: |
+          set -euo pipefail
+          py="$RUNNER_TEMP/f8-venv/bin/python"
+          "$py" -m scripts.audit_curriculum_runtime_matrix run --output f8-matrix
+          "$py" -m scripts.audit_curriculum_runtime_matrix candidate --output f8-matrix
+          find f8-matrix f8-preflight -type f -print0 | sort -z | xargs -0 sha256sum
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: curriculum-f8-matrix-${{ matrix.host }}
+          path: f8-matrix/
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: curriculum-f8-preflight-${{ matrix.host }}
+          path: f8-preflight/
+          if-no-files-found: error
+          retention-days: 90
+  compare:
+    needs: observe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11.18'
+      - name: Retrieve exact artifacts for this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/f8-compare" f8-result
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" > "$RUNNER_TEMP/f8-compare/artifacts.json"
+          for host in a b; do
+            name="curriculum-f8-matrix-$host"
+            item=$(jq -ce --arg n "$name" '[.artifacts[] | select(.name==$n and .expired==false)] | if length==1 then .[0] else error("artifact ambiguity") end' "$RUNNER_TEMP/f8-compare/artifacts.json")
+            id=$(jq -er '.id' <<< "$item")
+            sha=$(jq -er '.digest | select(startswith("sha256:")) | sub("^sha256:";"")' <<< "$item")
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/f8-compare/$host.zip"
+            echo "$sha  $RUNNER_TEMP/f8-compare/$host.zip" | sha256sum -c -
+            test "$(stat -c%s "$RUNNER_TEMP/f8-compare/$host.zip")" = "$(jq -er '.size_in_bytes' <<< "$item")"
+          done
+      - name: Compare independently hosted synthetic candidate results
+        run: |
+          set -euo pipefail
+          python -m scripts.audit_curriculum_runtime_matrix compare --left "$RUNNER_TEMP/f8-compare/a.zip" --right "$RUNNER_TEMP/f8-compare/b.zip" --output f8-result/comparison.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: curriculum-f8-cross-job-comparison
+          path: f8-result/
+          if-no-files-found: error
+          retention-days: 90
