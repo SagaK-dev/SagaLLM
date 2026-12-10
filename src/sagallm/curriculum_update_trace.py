@@ -264,10 +264,10 @@ def traced_update(model, optimizer, trace, rows, row_hashes, *, runtime_guard=No
              and trace.plan == runtime_guard.contract["trace_plan"]
              and trace.expected_lrs == runtime_guard.contract["per_update_lr"]),
             "Runtime guard binding drift")
-    if runtime_guard is not None:
-        runtime_guard.check(model,optimizer,index,before_forward=True)
     if lifecycle_check is not None:
         lifecycle_check("before_forward",index)
+    if runtime_guard is not None:
+        runtime_guard.check(model,optimizer,index,before_forward=True)
     expected = trace.plan[index]
     entry, predicted = prepared_entry(rows, row_hashes, expected["microbatch_size"])
     require(entry == expected, "Prepared group differs from plan")
@@ -300,10 +300,10 @@ def traced_update(model, optimizer, trace, rows, row_hashes, *, runtime_guard=No
         trace.append("backward", {"intent_sha256": intent, "packed": observed,
             "loss": result["response_loss"], "clip_norm": float(norm)})
         require(optimizer.param_groups[0]["lr"] == lr, "Optimizer LR drift before step")
-        if runtime_guard is not None:
-            runtime_guard.check(model,optimizer,index,before_forward=False)
         if lifecycle_check is not None:
             lifecycle_check("before_optimizer",index)
+        if runtime_guard is not None:
+            runtime_guard.check(model,optimizer,index,before_forward=False)
         stage = "OPTIMIZER_OUTCOME_UNCERTAIN"
         optimizer.step()
         check_adamw_steps(optimizer, params, index+1)
