@@ -4,6 +4,7 @@ on:
     paths:
       - 'scripts/audit_curriculum_production_binding.py'
       - 'scripts/audit_curriculum_replay_drift.py'
+      - 'scripts/audit_curriculum_first_update.py'
       - 'src/sagallm/curriculum_*.py'
       - 'src/sagallm/java_instruction_sft.py'
       - 'src/sagallm/java_curriculum_*.py'
@@ -76,6 +77,9 @@ jobs:
           py="$RUNNER_TEMP/f7-venv/bin/python"
           for test in test_curriculum_pilot_engine.py test_curriculum_training_grant.py test_curriculum_runtime.py test_curriculum_update_trace.py; do
             "$py" -m unittest discover -s tests -p "$test" -v
+          done
+          for mode in single two; do
+            "$py" -m scripts.audit_curriculum_first_update --mode "$mode" --output "f7-evidence/first-update-$mode.json"
           done
           sha256sum f7-evidence/*
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
