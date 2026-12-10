@@ -1,16 +1,22 @@
 """Read-only preparation of all nine production contracts, no forward/update."""
 import argparse
+from io import BytesIO
 import json
 from pathlib import Path
 import tempfile
 import zipfile
+
+import torch
 
 from sagallm import java_curriculum_rights as rights
 from sagallm import java_diverse_corpus as corpus
 from sagallm.curriculum_response_accumulation import (_load_v018_tokenizer,
     prepare_v018_scheduled_group)
 from sagallm.curriculum_update_trace import prepared_entry, plan_pin
-from sagallm.curriculum_runtime import contract_digest
+from sagallm.config import ModelConfig
+from sagallm.model import SagaTransformer
+from sagallm.curriculum_runtime import (contract_digest, model_snapshot, check_optimizer,
+    optimizer_state_pin, seed_state, environment, profile_pin)
 from scripts import audit_curriculum_f6 as f6
 from scripts import audit_curriculum_pilot_inputs as inputs
 from scripts import audit_curriculum_pilot_design as pilot
@@ -19,6 +25,39 @@ from scripts import audit_v018_training as historical
 from scripts.audit_curriculum_execution_contract import OPTIMIZER, LR
 
 require=rights.require
+
+def restore_parent_for_preparation(raw, inspected):
+    # f4 has already checked this immutable pinned byte snapshot, including
+    # its tensor layout/finite values. Check the digest again before loading.
+    require(rights.sha(raw)==historical.BEST==inspected["checkpoint_sha256"],
+            "Parent restore byte pin drift")
+    state=torch.load(BytesIO(raw),map_location="cpu",weights_only=True)
+    require(state["config"]==inspected["config"],"Parent restore config drift")
+    with torch.random.fork_rng(devices=[]):
+        model=SagaTransformer(ModelConfig(**inspected["config"]))
+        model.load_state_dict(state["model"],strict=True)
+    actual=model_snapshot(model)
+    require(all(actual[k]==inspected[k] for k in actual),"Parent restore fingerprint drift")
+    return model
+
+
+def prepare_optimizer(model, contract, parent):
+    before=model_snapshot(model)
+    spec=contract["optimizer"]
+    opt=torch.optim.AdamW(model.parameters(),lr=contract["per_update_lr"][0],
+        betas=tuple(spec["betas"]),eps=spec["eps"],weight_decay=spec["weight_decay"],
+        **{k:spec[k] for k in ("amsgrad","maximize","foreach","fused","capturable","differentiable")})
+    options=check_optimizer(model,opt,spec,contract["per_update_lr"][0],fresh=True)
+    require(model_snapshot(model)==before,"Optimizer construction mutated parent")
+    proposed={"schema":"sagallm-production-runtime-proposal-v1",
+        "scope":"PREPARATION_ONLY","contract_sha256":contract["contract_sha256"],
+        "initial_model":before,"environment":environment(),"rng":seed_state(contract["seed"]),
+        "parent_checkpoint_sha256":parent["checkpoint_sha256"],"training_admission":"NOT_AUTHORIZED"}
+    return {"observed_adamw_options":options,
+            "fresh_optimizer_state_sha256":optimizer_state_pin(model,opt,0),
+            "proposed_runtime_sha256":profile_pin(proposed),
+            "runtime_proposal":proposed,"actual_training_runtime_binding":"NOT_RUN"}
+
 
 def bind_contract(contract, index, tok, raw):
     require(contract_digest(contract)==contract["contract_sha256"]
@@ -75,6 +114,7 @@ def build(args):
             expected_parameters=1722048,context=384,tokenizer_vocab=tok.vocab_size,
             tokenizer_sha256=historical.TOKENIZER)
         require(parent==request["parent"],"Parent fingerprint drift")
+        model=restore_parent_for_preparation(parent_raw,parent)
         data=root/"canonical"
         corpus.build_java_diverse_corpus(data)
         corpus.verify_java_diverse_corpus(data)
@@ -102,7 +142,10 @@ def build(args):
             used={h for e in c["trace_plan"] for h in e["row_sha256"]}
             require(len(used&set(candidates))==(16 if c["arm"]==f6.ARMS[1] else 0),
                     "Treatment/control candidate membership drift")
-            records.append(bind_contract(c,merged,tok,raw))
+            binding=bind_contract(c,merged,tok,raw)
+            records.append({**binding,**prepare_optimizer(model,c,parent)})
+        require(model_snapshot(model)["state_sha256"]==parent["state_sha256"],
+                "Production preparation modified parent")
     return {"schema":"sagallm-curriculum-production-binding-v1",
             "request_sha256":request["request_sha256"],"parent":parent,"contracts":records,
             "prepared_groups":sum(x["prepared_groups"] for x in records),
