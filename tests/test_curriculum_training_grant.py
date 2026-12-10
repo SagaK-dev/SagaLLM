@@ -7,6 +7,8 @@ import tempfile
 import unittest
 
 from sagallm import curriculum_training_grant as g
+from sagallm import curriculum_grant_reservation as reservation
+from sagallm.curriculum_production_adapter import TrainingNotAuthorized
 
 
 class GrantTests(unittest.TestCase):
@@ -69,6 +71,56 @@ class GrantTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"distinct"):
             self.verify()
 
+    def reserve(self,revocations,ledger,**kwargs):
+        args={"trusted_policy_sha256":self.pin,"expected_request_sha256":"a"*64,
+              "expected_contract_sha256":"b"*64,"expected_evidence":self.evidence,
+              "trusted_as_of":"2026-12-10",
+              "expected_revocation_sha256":g.digest(g.canonical(revocations))}
+        args.update(kwargs)
+        return reservation.verify_and_reserve_local(self.grant,self.envelope,self.policy,
+                                                    revocations,ledger,**args)
+
+    def revocations(self):
+        return {"schema":"sagallm-curriculum-revocations-v1","as_of":"2026-12-10",
+                "revoked_policies":[],"revoked_grants":[]}
+
+    def test_reservation_cannot_be_reused_or_authorize(self):
+        ledger=self.root/"ledger"
+        ledger.mkdir(mode=0o700)
+        receipt=self.reserve(self.revocations(),ledger)
+        self.assertEqual(receipt["training_admission"],"NOT_AUTHORIZED")
+        self.assertEqual(len(list(ledger.iterdir())),1)
+        with self.assertRaises(FileExistsError):
+            self.reserve(self.revocations(),ledger)
+
+    def test_revocation_pin_and_freshness_reject_before_writing(self):
+        ledger=self.root/"ledger";ledger.mkdir(mode=0o700)
+        rev=self.revocations()
+        with self.assertRaisesRegex(ValueError,"Untrusted revocation"):
+            self.reserve(rev,ledger,expected_revocation_sha256="0"*64)
+        rev["as_of"]="2026-12-09"
+        with self.assertRaisesRegex(ValueError,"Stale revocation"):
+            self.reserve(rev,ledger)
+        rev=self.revocations()
+        rev["revoked_grants"]=[self.envelope["grant_sha256"]]
+        with self.assertRaisesRegex(ValueError,"revoked"):
+            self.reserve(rev,ledger)
+        self.assertEqual(list(ledger.iterdir()),[])
+
+    def test_public_reservation_denies_before_access(self):
+        class Trap:
+            def __fspath__(self):
+                raise AssertionError("ledger touched")
+        with self.assertRaises(TrainingNotAuthorized):
+            reservation.reserve_production_grant(ledger=Trap())
+
+    def test_existing_empty_marker_is_never_reclaimed(self):
+        ledger=self.root/"ledger";ledger.mkdir(mode=0o700)
+        key=g.digest(g.canonical({"request_sha256":"a"*64,"contract_sha256":"b"*64}))
+        marker=ledger/(key+".json");marker.touch(mode=0o600)
+        with self.assertRaises(FileExistsError):
+            self.reserve(self.revocations(),ledger)
+        self.assertEqual(marker.read_bytes(),b"")
 
 if __name__=="__main__":
     unittest.main()

@@ -41,7 +41,7 @@ def restore_parent_for_preparation(raw, inspected):
     return model
 
 
-def prepare_optimizer(model, contract, parent):
+def prepare_optimizer(model, contract, parent, inspect_runtime=None):
     before=model_snapshot(model)
     spec=contract["optimizer"]
     opt=torch.optim.AdamW(model.parameters(),lr=contract["per_update_lr"][0],
@@ -53,6 +53,8 @@ def prepare_optimizer(model, contract, parent):
         "scope":"PREPARATION_ONLY","contract_sha256":contract["contract_sha256"],
         "initial_model":before,"environment":environment(),"rng":seed_state(contract["seed"]),
         "parent_checkpoint_sha256":parent["checkpoint_sha256"],"training_admission":"NOT_AUTHORIZED"}
+    if inspect_runtime is not None:
+        inspect_runtime(model,opt,contract,parent)
     return {"observed_adamw_options":options,
             "fresh_optimizer_state_sha256":optimizer_state_pin(model,opt,0),
             "proposed_runtime_sha256":profile_pin(proposed),
@@ -95,7 +97,7 @@ def bind_contract(contract, index, tok, raw):
             "prepared_supervised_tokens":sum(e["supervised_tokens"] for e in plan),
             "optimizer_returns":0}
 
-def build(args):
+def build(args, inspect_runtime=None):
     source=f6.archive(args.rehearsal)
     request=f6.review_scope(source,args.contracts)
     contracts=f6.obj(f6.read_bundle(args.contracts,size=f6.F1_SIZE,zip_sha=f6.F1_ZIP,
@@ -143,7 +145,7 @@ def build(args):
             require(len(used&set(candidates))==(16 if c["arm"]==f6.ARMS[1] else 0),
                     "Treatment/control candidate membership drift")
             binding=bind_contract(c,merged,tok,raw)
-            records.append({**binding,**prepare_optimizer(model,c,parent)})
+            records.append({**binding,**prepare_optimizer(model,c,parent,inspect_runtime=inspect_runtime)})
         require(model_snapshot(model)["state_sha256"]==parent["state_sha256"],
                 "Production preparation modified parent")
     return {"schema":"sagallm-curriculum-production-binding-v1",

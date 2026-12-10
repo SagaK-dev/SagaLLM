@@ -47,11 +47,18 @@ def cpu_record():
         result["cpu"]=fields
     return result
 
+MODES={"single":(1,False),"two":(2,True),
+       "one-off":(1,False),"one-on":(1,True),"two-off":(2,False),"two-on":(2,True)}
+
+
 def build(mode):
     torch.use_deterministic_algorithms(True)
     torch.set_float32_matmul_precision("highest")
-    torch.set_num_threads(1 if mode=="single" else 2)
-    torch.backends.mkldnn.enabled=mode!="single"
+    threads,mkldnn=MODES[mode]
+    if mode in ("one-off","one-on","two-off","two-on"):
+        torch.set_num_interop_threads(1)
+    torch.set_num_threads(threads)
+    torch.backends.mkldnn.enabled=mkldnn
     results=[]
     for seed in fixture.SEEDS:
         torch.manual_seed(71)
@@ -80,7 +87,7 @@ def build(mode):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--mode",choices=("single","two"),required=True)
+    p.add_argument("--mode",choices=tuple(MODES),required=True)
     p.add_argument("--output",type=Path,required=True)
     a=p.parse_args()
     with a.output.open("xb") as f:f.write(serialized(build(a.mode)))
