@@ -27,6 +27,11 @@ hypotheses, not findings. The exact f6 gate remains unchanged and failed.
 
 The new stdlib drift audit independently verifies both archives and
 localizes differences without changing the acceptance threshold.
+The first-update diagnostic records CPU family/model/flags, PyTorch build
+and dispatch, gradients before/after clipping, model and AdamW fingerprints
+in separate processes for one-thread/no-MKLDNN and two-thread/MKLDNN modes.
+These modes change two factors jointly, so they cannot identify an individual
+cause; compare corresponding modes on separately recorded hosts first.
 
 ## f7-b/c: read-only production preparation
 
@@ -38,7 +43,10 @@ re-encode through the pinned v0.18 tokenizer, and match all 576
 prepared group digests, token counts, context and optimizer proposal.
 The control arms must contain zero candidate rows; treatment must
 contain all 16. Parent config/topology/state are matched against the
-f6 request. No historical forward, optimizer updates, validation or
+f6 request. Restore the pinned model in memory and construct a fresh AdamW
+for each of the nine contracts, checking exact options and empty moments;
+record a preparation-only runtime proposal and expected seed hashes.
+No historical forward, optimizer updates, validation or
 TEST encoding/scoring. This is not actual exposure evidence.
 
 ## f7-d/e: guarded training-loop implementation
