@@ -249,7 +249,8 @@ def check_adamw_steps(optimizer, params, expected):
                 and float(step) == expected, "AdamW step counter drift")
 
 
-def traced_update(model, optimizer, trace, rows, row_hashes, *, runtime_guard=None):
+def traced_update(model, optimizer, trace, rows, row_hashes, *, runtime_guard=None,
+                  lifecycle_check=None):
     """Internal prospective adapter: no admission, checkpoint or dataset loading."""
     state = replay(trace.events, trace.plan, contract_sha256=trace.contract_sha256,
                    expected_lrs=trace.expected_lrs, runtime_sha256=trace.runtime_sha256)
@@ -265,6 +266,8 @@ def traced_update(model, optimizer, trace, rows, row_hashes, *, runtime_guard=No
             "Runtime guard binding drift")
     if runtime_guard is not None:
         runtime_guard.check(model,optimizer,index,before_forward=True)
+    if lifecycle_check is not None:
+        lifecycle_check("before_forward",index)
     expected = trace.plan[index]
     entry, predicted = prepared_entry(rows, row_hashes, expected["microbatch_size"])
     require(entry == expected, "Prepared group differs from plan")
@@ -299,9 +302,13 @@ def traced_update(model, optimizer, trace, rows, row_hashes, *, runtime_guard=No
         require(optimizer.param_groups[0]["lr"] == lr, "Optimizer LR drift before step")
         if runtime_guard is not None:
             runtime_guard.check(model,optimizer,index,before_forward=False)
+        if lifecycle_check is not None:
+            lifecycle_check("before_optimizer",index)
         stage = "OPTIMIZER_OUTCOME_UNCERTAIN"
         optimizer.step()
         check_adamw_steps(optimizer, params, index+1)
+        if lifecycle_check is not None:
+            lifecycle_check("after_optimizer",index)
         receipt = runtime_guard.returned(model,optimizer,index) if runtime_guard is not None else {}
         return trace.append("optimizer_returned", {
             "backward_sha256": trace.events[-1]["event_sha256"],
