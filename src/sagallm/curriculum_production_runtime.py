@@ -11,7 +11,7 @@ import os
 import torch
 
 from .curriculum_runtime import (contract_digest, profile_pin, environment, seed_state,
-    current_rng, model_snapshot, check_optimizer, optimizer_state_pin)
+    current_rng, model_snapshot, check_optimizer, optimizer_state_pin, check_live_state)
 from .curriculum_update_trace import plan_pin, prepared_entry
 from .exposure_trace import canonical, digest, is_sha, require
 from .curriculum_production_adapter import TrainingNotAuthorized
@@ -99,6 +99,7 @@ class ProductionRuntimeGuard:
                 "Production seed/RNG drift")
         require(model_snapshot(self.model)==self.profile["initial_model"],
                 "Production model state drift")
+        self.inspect_live(self.model,self.optimizer,0,before_forward=True)
         options=check_optimizer(self.model,self.optimizer,self.contract["optimizer"],
                                 self.contract["per_update_lr"][0],fresh=True)
         require(optimizer_state_pin(self.model,self.optimizer,0)==self.optimizer_sha256,
@@ -106,6 +107,13 @@ class ProductionRuntimeGuard:
         return {"contract_sha256":self.contract_sha256,"profile_sha256":self.profile_sha256,
                 "model_state_sha256":self.state_sha256,"optimizer_state_sha256":self.optimizer_sha256,
                 "optimizer_options":options,"training_admission":"NOT_AUTHORIZED"}
+
+    def inspect_live(self,model,optimizer,index,*,before_forward,after_step=False):
+        """Read-only state invariant check; not an authorization to update."""
+        require(self.profile["hardware_sha256"]==hardware_pin(),
+                "Production hardware fingerprint drift")
+        return check_live_state(self,model,optimizer,index,
+                                before_forward=before_forward,after_step=after_step)
 
     def validate_group(self,index,rows,row_hashes):
         require(type(index) is int and 0<=index<64,"Invalid production update index")
