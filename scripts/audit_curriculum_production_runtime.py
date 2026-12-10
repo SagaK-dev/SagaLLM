@@ -50,6 +50,7 @@ def build(args):
     torch.use_deterministic_algorithms(True)
     torch.set_float32_matmul_precision("highest")
     torch.set_default_dtype(torch.float32)
+    torch.set_num_interop_threads(1)
     torch.set_num_threads(1)
     torch.backends.mkldnn.enabled=False
     hw=hardware_record()
@@ -73,6 +74,25 @@ def build(args):
             pass
         else:
             raise ValueError("Unauthorized production update admitted")
+        # A modified live RNG or profile must fail the update-zero check.
+        random.random()
+        try:
+            guard.preflight()
+        except ValueError as exc:
+            require("seed/RNG drift" in str(exc),"Wrong RNG rejection")
+        else:
+            raise ValueError("RNG mutation admitted")
+        random.seed(c["seed"])
+        guard.preflight()
+        guard.profile["hardware_sha256"]="0"*64
+        try:
+            guard.preflight()
+        except ValueError as exc:
+            require("guard pin drift" in str(exc),"Wrong profile rejection")
+        else:
+            raise ValueError("Profile mutation admitted")
+        guard.profile=deepcopy(profile)
+        guard.preflight()
         require(model_snapshot(model)==snap and not opt.state,"Unexpected production mutation")
         records.append({"seed":c["seed"],"arm":c["arm"],"profile":profile,
                         "receipt":receipt,"update_denial":"PASS","approved_profile":"NOT_ESTABLISHED"})
