@@ -22,7 +22,7 @@ from .java_instruction_sft import pack
 VALIDATION_STEPS=(0,16,32,48,64)
 
 
-def score_validation(model, rows):
+def score_validation(model, rows, *, before_batch=None):
     """Token-weighted cross entropy; never changes training RNG or parameters."""
     require(type(rows) is list and 0<len(rows)<=228,"Invalid validation coverage")
     before=model_snapshot(model)
@@ -32,6 +32,8 @@ def score_validation(model, rows):
     try:
         with torch.inference_mode():
             for i in range(0,len(rows),4):
+                if before_batch is not None:
+                    before_batch(i//4)
                 batch=rows[i:i+4]
                 for row in batch:
                     x,y=row["x"],row["y"]
@@ -172,7 +174,8 @@ def _execute(model,optimizer,guard,groups,hashes,validation,validation_hashes,ou
     def validate(step):
         check_stage("before_validation",step)
         boundary(step)
-        values=score_validation(model,validation)
+        values=score_validation(model,validation,before_batch=(
+            lambda _: guard.session.check("before_validation_batch",step)) if production else None)
         check_stage("before_checkpoint",step)
         boundary(step)
         checkpoint=snapshot_checkpoint(model,guard,step,output/f"step-{step:02d}.pt")
