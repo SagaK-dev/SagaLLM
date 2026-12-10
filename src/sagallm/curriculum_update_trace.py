@@ -128,7 +128,7 @@ def replay(events, plan, *, contract_sha256=None, expected_lrs=None, runtime_sha
                 header["runtime_sha256"] = runtime_sha256
             if reservation_sha256 is not None:
                 header["reservation_sha256"]=reservation_sha256
-                header["training_admission"]="SCOPED_GRANT_VERIFIED_LOCALLY"
+                header["training_admission"]="RESERVATION_BOUND_NOT_AUTHENTICATED"
             require(kind == "header" and p == header, "Trace header drift")
         elif kind == "intent":
             require(pending is None and completed < len(plan)
@@ -187,7 +187,7 @@ def replay(events, plan, *, contract_sha256=None, expected_lrs=None, runtime_sha
             "pending_update": completed if pending is not None else None,
             "stop_reason": final, **counts, "authenticated_attestation": False,
             "historical_exposure_verified": False,
-            "training_admission": "NOT_AUTHORIZED" if reservation_sha256 is None else "SCOPED_GRANT_VERIFIED_LOCALLY",
+            "training_admission": "NOT_AUTHORIZED" if reservation_sha256 is None else "RESERVATION_BOUND_NOT_AUTHENTICATED",
             **({} if reservation_sha256 is None else {"reservation_sha256":reservation_sha256})}
 
 
@@ -211,7 +211,7 @@ class CurriculumUpdateTrace:
                 header["runtime_sha256"] = runtime_sha256
             if reservation_sha256 is not None:
                 header["reservation_sha256"]=reservation_sha256
-                header["training_admission"]="SCOPED_GRANT_VERIFIED_LOCALLY"
+                header["training_admission"]="RESERVATION_BOUND_NOT_AUTHENTICATED"
             self.append("header", header)
         except BaseException:
             self.handle.close()
@@ -280,6 +280,11 @@ def traced_update(model, optimizer, trace, rows, row_hashes, *, runtime_guard=No
              and trace.plan == runtime_guard.contract["trace_plan"]
              and trace.expected_lrs == runtime_guard.contract["per_update_lr"]),
             "Runtime guard binding drift")
+    if trace.reservation_sha256 is not None:
+        from .curriculum_production_runtime import EnrolledProductionGuard
+        require(type(runtime_guard) is EnrolledProductionGuard
+                and runtime_guard.reservation_sha256==trace.reservation_sha256,
+                "Production reservation/runtime binding drift")
     if lifecycle_check is not None:
         lifecycle_check("before_forward",index)
     if runtime_guard is not None:
@@ -305,6 +310,10 @@ def traced_update(model, optimizer, trace, rows, row_hashes, *, runtime_guard=No
         require(len(observed)<len(predicted) and item == predicted[len(observed)],
                 "Actual pre-forward packed tensor drift")
         observed.append(item)
+        if trace.reservation_sha256 is not None:
+            require(lifecycle_check is not None,"Production lifecycle missing")
+            lifecycle_check("before_microbatch",index)
+            runtime_guard.inspect_live(model,optimizer,index,before_forward=False)
     try:
         optimizer.zero_grad(set_to_none=True)
         result = backward_response_group(model, rows, expected_tokens=entry["supervised_tokens"],
