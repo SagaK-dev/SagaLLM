@@ -96,7 +96,8 @@ def valid_batches(batches, entry):
             "Microbatch accounting drift")
 
 
-def replay(events, plan, *, contract_sha256=None, expected_lrs=None, runtime_sha256=None):
+def replay(events, plan, *, contract_sha256=None, expected_lrs=None, runtime_sha256=None,
+           reservation_sha256=None):
     """Validate transition order and re-count only completed optimizer returns."""
     pin = plan_pin(plan)
     require((contract_sha256 is None and expected_lrs is None) or
@@ -106,6 +107,8 @@ def replay(events, plan, *, contract_sha256=None, expected_lrs=None, runtime_sha
             "Invalid contract binding")
     require(runtime_sha256 is None or (is_sha(runtime_sha256) and is_sha(contract_sha256)),
             "Invalid runtime binding")
+    require(reservation_sha256 is None or (is_sha(reservation_sha256) and is_sha(runtime_sha256)),
+            "Invalid reservation binding")
     tip, pending, backward, completed, final = ZERO, None, None, 0, None
     counts = {"rows": 0, "supervised_tokens": 0, "microbatches": 0, "padded_positions": 0}
     require(1 <= len(events) <= 3*MAX_UPDATES+2, "Trace event bound")
@@ -123,6 +126,9 @@ def replay(events, plan, *, contract_sha256=None, expected_lrs=None, runtime_sha
                 header["contract_sha256"] = contract_sha256
             if runtime_sha256 is not None:
                 header["runtime_sha256"] = runtime_sha256
+            if reservation_sha256 is not None:
+                header["reservation_sha256"]=reservation_sha256
+                header["training_admission"]="RESERVATION_BOUND_NOT_AUTHENTICATED"
             require(kind == "header" and p == header, "Trace header drift")
         elif kind == "intent":
             require(pending is None and completed < len(plan)
@@ -180,16 +186,20 @@ def replay(events, plan, *, contract_sha256=None, expected_lrs=None, runtime_sha
             "plan_sha256": pin, "tip_sha256": tip, "optimizer_returns": completed,
             "pending_update": completed if pending is not None else None,
             "stop_reason": final, **counts, "authenticated_attestation": False,
-            "historical_exposure_verified": False, "training_admission": "NOT_AUTHORIZED"}
+            "historical_exposure_verified": False,
+            "training_admission": "NOT_AUTHORIZED" if reservation_sha256 is None else "RESERVATION_BOUND_NOT_AUTHENTICATED",
+            **({} if reservation_sha256 is None else {"reservation_sha256":reservation_sha256})}
 
 
 class CurriculumUpdateTrace:
-    def __init__(self, path, plan, *, contract_sha256=None, expected_lrs=None, runtime_sha256=None):
+    def __init__(self, path, plan, *, contract_sha256=None, expected_lrs=None, runtime_sha256=None,
+                 reservation_sha256=None):
         self.plan = deepcopy(plan)
         pin = plan_pin(self.plan)
         self.contract_sha256 = contract_sha256
         self.expected_lrs = deepcopy(expected_lrs)
         self.runtime_sha256 = runtime_sha256
+        self.reservation_sha256 = reservation_sha256
         self.events = []
         self.poisoned = False
         self.handle = Path(path).open("xb")
@@ -199,6 +209,9 @@ class CurriculumUpdateTrace:
                 header["contract_sha256"] = contract_sha256
             if runtime_sha256 is not None:
                 header["runtime_sha256"] = runtime_sha256
+            if reservation_sha256 is not None:
+                header["reservation_sha256"]=reservation_sha256
+                header["training_admission"]="RESERVATION_BOUND_NOT_AUTHENTICATED"
             self.append("header", header)
         except BaseException:
             self.handle.close()
@@ -217,7 +230,8 @@ class CurriculumUpdateTrace:
                 "kind": kind, "payload": deepcopy(payload)}
         event = {**body, "event_sha256": digest(canonical(body))}
         summary = replay(self.events+[event], self.plan, contract_sha256=self.contract_sha256,
-                         expected_lrs=self.expected_lrs, runtime_sha256=self.runtime_sha256)
+                         expected_lrs=self.expected_lrs, runtime_sha256=self.runtime_sha256,
+                         reservation_sha256=self.reservation_sha256)
         raw = canonical(event)+b"\n"
         require(self.handle.tell()+len(raw) <= MAX_BYTES, "Trace size bound")
         try:
@@ -232,7 +246,8 @@ class CurriculumUpdateTrace:
 
     def stop(self):
         state = replay(self.events, self.plan, contract_sha256=self.contract_sha256,
-                       expected_lrs=self.expected_lrs, runtime_sha256=self.runtime_sha256)
+                       expected_lrs=self.expected_lrs, runtime_sha256=self.runtime_sha256,
+                         reservation_sha256=self.reservation_sha256)
         require(state["pending_update"] is None, "Cannot stop unresolved update")
         reason = "PLAN_COMPLETE" if state["optimizer_returns"] == len(self.plan) else "EARLY_STOP"
         return self.append("stop", {"reason": reason,
@@ -253,7 +268,8 @@ def traced_update(model, optimizer, trace, rows, row_hashes, *, runtime_guard=No
                   lifecycle_check=None):
     """Internal prospective adapter: no admission, checkpoint or dataset loading."""
     state = replay(trace.events, trace.plan, contract_sha256=trace.contract_sha256,
-                   expected_lrs=trace.expected_lrs, runtime_sha256=trace.runtime_sha256)
+                   expected_lrs=trace.expected_lrs, runtime_sha256=trace.runtime_sha256,
+                   reservation_sha256=trace.reservation_sha256)
     index = state["optimizer_returns"]
     require(not trace.poisoned and state["stop_reason"] is None
             and state["pending_update"] is None and index < len(trace.plan),
@@ -264,6 +280,11 @@ def traced_update(model, optimizer, trace, rows, row_hashes, *, runtime_guard=No
              and trace.plan == runtime_guard.contract["trace_plan"]
              and trace.expected_lrs == runtime_guard.contract["per_update_lr"]),
             "Runtime guard binding drift")
+    if trace.reservation_sha256 is not None:
+        from .curriculum_production_runtime import EnrolledProductionGuard
+        require(type(runtime_guard) is EnrolledProductionGuard
+                and runtime_guard.reservation_sha256==trace.reservation_sha256,
+                "Production reservation/runtime binding drift")
     if lifecycle_check is not None:
         lifecycle_check("before_forward",index)
     if runtime_guard is not None:
@@ -289,6 +310,10 @@ def traced_update(model, optimizer, trace, rows, row_hashes, *, runtime_guard=No
         require(len(observed)<len(predicted) and item == predicted[len(observed)],
                 "Actual pre-forward packed tensor drift")
         observed.append(item)
+        if trace.reservation_sha256 is not None:
+            require(lifecycle_check is not None,"Production lifecycle missing")
+            lifecycle_check("before_microbatch",index)
+            runtime_guard.inspect_live(model,optimizer,index,before_forward=False)
     try:
         optimizer.zero_grad(set_to_none=True)
         result = backward_response_group(model, rows, expected_tokens=entry["supervised_tokens"],
@@ -326,7 +351,7 @@ def traced_update(model, optimizer, trace, rows, row_hashes, *, runtime_guard=No
 
 
 def verify_trace(path, plan, *, expected_sha256=None, contract_sha256=None, expected_lrs=None,
-                 runtime_sha256=None):
+                 runtime_sha256=None, reservation_sha256=None):
     p = Path(path)
     require(p.is_file() and not p.is_symlink() and 0<p.stat().st_size<=MAX_BYTES,
             "Unsafe trace path")
@@ -341,4 +366,5 @@ def verify_trace(path, plan, *, expected_sha256=None, contract_sha256=None, expe
         require(line == canonical(obj), "Noncanonical trace line")
         events.append(obj)
     return {**replay(events, plan, contract_sha256=contract_sha256,
-                     expected_lrs=expected_lrs, runtime_sha256=runtime_sha256), "trace_sha256": sha}
+                     expected_lrs=expected_lrs, runtime_sha256=runtime_sha256,
+                     reservation_sha256=reservation_sha256), "trace_sha256": sha}

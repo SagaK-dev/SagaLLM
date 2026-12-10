@@ -128,3 +128,40 @@ class ProductionRuntimeGuard:
 
     def returned(self,*args,**kwargs):
         raise TrainingNotAuthorized("Production runtime NOT_AUTHORIZED")
+
+
+class EnrolledProductionGuard(ProductionRuntimeGuard):
+    """Continuous live checks for a separately enrolled and reserved grant.
+
+    The base guard's profile remains immutable preparation evidence; the
+    deployment request separately binds that exact profile to authorization.
+    """
+    def __init__(self,model,optimizer,contract,profile,*,session):
+        from .curriculum_production_enrollment import DeploymentSession
+        require(type(session) is DeploymentSession,"Expected enrolled deployment session")
+        require(session.receipt is not None,"Production reservation missing")
+        self.session=session
+        super().__init__(model,optimizer,contract,profile,
+            expected_contract_sha256=session.request["contract_sha256"],
+            expected_profile_sha256=session.request["profile_sha256"])
+        self.reservation_sha256=digest(canonical(session.receipt))
+
+    def verify_binding(self):
+        require(self.session.request["contract_sha256"]==self.contract_sha256
+                and self.session.request["profile_sha256"]==self.profile_sha256
+                and digest(canonical(self.session.receipt))==self.reservation_sha256,
+                "Production grant/runtime binding drift")
+
+    def check(self,model,optimizer,index,*,before_forward,after_step=False):
+        self.verify_binding()
+        stage="guard_after_optimizer" if after_step else ("guard_before_forward" if before_forward else "guard_before_optimizer")
+        self.session.check(stage,index)
+        return self.inspect_live(model,optimizer,index,before_forward=before_forward,
+                                 after_step=after_step)
+
+    def returned(self,model,optimizer,index):
+        actual=self.check(model,optimizer,index,before_forward=False,after_step=True)
+        self.state_sha256=actual["state_sha256"]
+        self.optimizer_sha256=optimizer_state_pin(model,optimizer,index+1)
+        self.next_update+=1
+        return {"model_state_sha256":self.state_sha256,"optimizer_state_sha256":self.optimizer_sha256}

@@ -191,6 +191,19 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(result["optimizer_returns"],0)
         self.assertEqual(result["pending_update"],0)
 
+    def test_reservation_header_is_not_execution_authority(self):
+        opts={"contract_sha256":"a"*64,"expected_lrs":[0.001]*len(self.plan),
+              "runtime_sha256":"b"*64,"reservation_sha256":"c"*64}
+        with CurriculumUpdateTrace(self.path,self.plan,**opts) as trace:
+            self.assertEqual(trace.events[0]["payload"]["reservation_sha256"],"c"*64)
+            trace.stop()
+        result=verify_trace(self.path,self.plan,**opts)
+        self.assertEqual(result["training_admission"],"RESERVATION_BOUND_NOT_AUTHENTICATED")
+        self.assertFalse(result["authenticated_attestation"])
+        self.assertEqual(result["optimizer_returns"],0)
+        bad={**opts,"reservation_sha256":"d"*64}
+        with self.assertRaisesRegex(ValueError,"header drift"):
+            verify_trace(self.path,self.plan,**bad)
 
 if __name__ == "__main__":
     unittest.main()
