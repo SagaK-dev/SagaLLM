@@ -60,7 +60,7 @@ def validate_manifest(data):
     request=data["request"]
     require(type(request) is dict and set(request)=={"schema","approval_request_sha256",
             "contract_sha256","profile_sha256","validation_tensor_sha256","evaluation_proposal_sha256",
-            "wheel_lock_sha256","release_sha256"}
+            "wheel_lock_sha256","release_sha256","platform_measurement_sha256"}
             and request["schema"]==REQUEST_SCHEMA
             and all(is_sha(v) for k,v in request.items() if k!="schema")
             and request["release_sha256"]==data["release_sha256"],"Deployment request drift")
