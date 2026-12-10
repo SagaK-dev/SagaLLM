@@ -117,3 +117,64 @@ class DeploymentRevocations:
         self.previous=(seq,body_pin)
         self.last_clock=now
         return today,snapshot,pin
+
+
+class DeploymentSession:
+    """A process-local checked grant; created only from enrolled exact bytes."""
+    def __init__(self,manifest,grant,envelope,*,root):
+        from copy import deepcopy
+        require_enrollment()
+        self.manifest,self.grant,self.envelope=deepcopy((manifest,grant,envelope))
+        self.manifest_sha256=digest(canonical(self.manifest))
+        require(self.manifest_sha256 in ENROLLED_MANIFESTS,"Unenrolled deployment manifest")
+        validate_manifest(self.manifest)
+        require(release_digest(root)==self.manifest["release_sha256"],"Deployment release drift")
+        self.request=self.manifest["request"]
+        self.request_sha256=digest(canonical(self.request))
+        self.policy=self.manifest["policy"]
+        self.policy_sha256=digest(canonical(self.policy))
+        self.revocations=DeploymentRevocations(self.manifest)
+        self.ledger=self.manifest["ledger_path"]
+        self.receipt=None
+        self.checks={}
+        self.verify()
+
+    def _args(self):
+        return {"trusted_policy_sha256":self.policy_sha256,
+                "expected_request_sha256":self.request_sha256,
+                "expected_contract_sha256":self.request["contract_sha256"],
+                "expected_evidence":self.manifest["evidence"]}
+
+    def verify(self):
+        require_enrollment()
+        require(digest(canonical(self.manifest))==self.manifest_sha256
+                and self.manifest_sha256 in ENROLLED_MANIFESTS
+                and digest(canonical(self.request))==self.request_sha256,"Deployment scope drift")
+        today,snapshot,pin=self.revocations()
+        verified=verify_grant(self.grant,self.envelope,self.policy,trusted_as_of=today,**self._args())
+        verify_revocation(snapshot,expected_sha256=pin,trusted_as_of=today,verified=verified)
+        return verified,today,pin
+
+    def reserve(self):
+        from .curriculum_grant_reservation import _reserve
+        require(self.receipt is None,"Deployment already reserved")
+        verified,today,pin=self.verify()
+        self.receipt=_reserve(self.ledger,verified,pin,today)
+        return digest(canonical(self.receipt))
+
+    def check(self,stage,step):
+        from .curriculum_signed_rehearsal import check_marker
+        require(self.receipt is not None,"Deployment reservation missing")
+        verified,_,_=self.verify()
+        require(all(verified[k]==self.receipt[k] for k in
+                    ("grant_sha256","policy_sha256","request_sha256","contract_sha256","evidence_sha256")),
+                "Deployment reservation scope drift")
+        check_marker(self.ledger,self.receipt)
+        self.checks[stage]=self.checks.get(stage,0)+1
+
+    def report(self):
+        require(self.receipt is not None,"Deployment reservation missing")
+        return {"scope":"PRODUCTION","manifest_sha256":self.manifest_sha256,
+                "request_sha256":self.request_sha256,"reservation_sha256":digest(canonical(self.receipt)),
+                "grant_sha256":self.receipt["grant_sha256"],"checks":dict(self.checks),
+                "training_admission":"SCOPED_GRANT_VERIFIED_LOCALLY"}
