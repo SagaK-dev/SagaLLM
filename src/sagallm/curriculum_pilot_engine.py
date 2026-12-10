@@ -88,8 +88,15 @@ def snapshot_checkpoint(model, guard, step, path):
     return {"filename":Path(path).name,"sha256":digest(raw),"state_sha256":snap["state_sha256"]}
 
 
+def validation_pin(rows,hashes):
+    require(len(rows)==len(hashes)>0,"Validation coverage drift")
+    return digest(canonical([{"id":h,"x":r["x"].tolist(),"y":r["y"].tolist(),
+                              "response_tokens":r["response_tokens"]}
+                             for h,r in zip(hashes,rows)]))
+
+
 def execute_synthetic(model, optimizer, guard, groups, hashes, validation,
-                      validation_hashes, output):
+                      validation_hashes, output, *, lifecycle=None):
     """Full 64-step engine, with validation snapshots and fail-closed stops.
 
     Only internally generated synthetic fixture data may be used in CI.
@@ -99,6 +106,8 @@ def execute_synthetic(model, optimizer, guard, groups, hashes, validation,
     require(type(guard) is RuntimeGuard and guard.contract["arm"]=="synthetic"
             and guard.profile["scope"]=="SYNTHETIC_ONLY" and guard.next_update==0
             and not guard.poisoned,"Only fresh synthetic runtime permitted")
+    require(model is guard.model and optimizer is guard.optimizer,"Engine runtime identity drift")
+    guard.check(model,optimizer,0,before_forward=True)
     c=guard.contract
     require(len(groups)==len(hashes)==len(c["trace_plan"])==64,
             "Expected complete 64-update plan")
@@ -111,13 +120,21 @@ def execute_synthetic(model, optimizer, guard, groups, hashes, validation,
             and all(is_sha(h) for h in validation_hashes)
             and not train_ids.intersection(validation_hashes),"Validation membership collision")
     # Bind exact evaluation tensors, not just caller-provided row labels.
-    val_pin=digest(canonical([{"id":h,"x":r["x"].tolist(),"y":r["y"].tolist()}
-                               for h,r in zip(validation_hashes,validation)]))
+    val_pin=validation_pin(validation,validation_hashes)
+    if lifecycle is not None:
+        lifecycle("before_output",0)
+    def check_stage(stage,step):
+        if lifecycle is not None:
+            lifecycle(stage,step)
+        require(validation_pin(validation,validation_hashes)==val_pin,
+                "Validation tensor drift")
     output=Path(output)
     output.mkdir(mode=0o700)
     records=[]
     def validate(step):
+        check_stage("before_validation",step)
         values=score_validation(model,validation)
+        check_stage("before_checkpoint",step)
         checkpoint=snapshot_checkpoint(model,guard,step,output/f"step-{step:02d}.pt")
         records.append({"step":step,**values,"checkpoint":checkpoint})
     try:
@@ -126,7 +143,8 @@ def execute_synthetic(model, optimizer, guard, groups, hashes, validation,
                 contract_sha256=guard.contract_sha256,expected_lrs=c["per_update_lr"],
                 runtime_sha256=guard.profile_sha256) as trace:
             for i,(rows,ids) in enumerate(zip(groups,hashes)):
-                traced_update(model,optimizer,trace,rows,ids,runtime_guard=guard)
+                traced_update(model,optimizer,trace,rows,ids,runtime_guard=guard,
+                              lifecycle_check=check_stage if lifecycle is not None else None)
                 if i+1 in VALIDATION_STEPS:
                     validate(i+1)
             trace.stop()
@@ -146,12 +164,15 @@ def execute_synthetic(model, optimizer, guard, groups, hashes, validation,
         for r in records:
             p=output/r["checkpoint"]["filename"]
             require(digest(p.read_bytes())==r["checkpoint"]["sha256"],"Saved checkpoint drift")
+        check_stage("before_completion",64)
         selected=min(records,key=lambda r:(r["loss"],r["step"]))
         report={"schema":"sagallm-curriculum-synthetic-engine-v1",
                 "status":"SYNTHETIC_COMPLETE","contract_sha256":guard.contract_sha256,
                 "validation_tensor_sha256":val_pin,"validation":records,"selected":selected,
                 "journal":journal,"resume_supported":False,"test_scoring":"NOT_RUN",
                 "production_training":False,"training_admission":"NOT_AUTHORIZED"}
+        if lifecycle is not None:
+            report["lifecycle_checked"]=True
         # Publish only a complete durable report, atomically and without
         # replacing any existing completion marker. No recovery/resume path.
         staged=output/".complete.pending"
