@@ -17,10 +17,26 @@ from .curriculum_grant_reservation import verify_revocation
 
 # Never derive this allowlist from a CLI argument, environment variable,
 # unsigned candidate report, test key, or a locally supplied policy.
-ENROLLED_MANIFESTS=()
+from .curriculum_enrolled_manifest_pins import ENROLLED_MANIFESTS
 SCHEMA="sagallm-curriculum-deployment-enrollment-v1"
 REQUEST_SCHEMA="sagallm-curriculum-production-execution-request-v1"
 REVOCATION_DOMAIN="SagaLLM production revocation snapshot v1"
+
+
+def release_digest(root):
+    """Bind Python source bytes in the reviewed checkout; not a full OS lock."""
+    root=Path(root)
+    entries=[]
+    for base in ("src/sagallm","scripts"):
+        for path in sorted((root/base).rglob("*.py")):
+            name=path.relative_to(root).as_posix()
+            if name=="src/sagallm/curriculum_enrolled_manifest_pins.py":
+                continue  # separate deployment trust anchor; avoid circular pin
+            require(path.is_file() and not path.is_symlink() and path.stat().st_size<=4*1024*1024,
+                    "Unsafe release source")
+            entries.append({"path":name,"sha256":digest(path.read_bytes())})
+    require(entries and len(entries)<=2000,"Release source coverage drift")
+    return digest(canonical(entries))
 
 
 def require_enrollment():
