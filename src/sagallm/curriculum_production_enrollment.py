@@ -128,7 +128,8 @@ class DeploymentSession:
         self.manifest_sha256=digest(canonical(self.manifest))
         require(self.manifest_sha256 in ENROLLED_MANIFESTS,"Unenrolled deployment manifest")
         validate_manifest(self.manifest)
-        require(release_digest(root)==self.manifest["release_sha256"],"Deployment release drift")
+        self.root=Path(root).resolve()
+        require(release_digest(self.root)==self.manifest["release_sha256"],"Deployment release drift")
         self.request=self.manifest["request"]
         self.request_sha256=digest(canonical(self.request))
         self.policy=self.manifest["policy"]
@@ -165,6 +166,10 @@ class DeploymentSession:
     def check(self,stage,step):
         from .curriculum_signed_rehearsal import check_marker
         require(self.receipt is not None,"Deployment reservation missing")
+        if stage=="before_completion":
+            from .curriculum_platform_lock import verify_fresh
+            require(release_digest(self.root)==self.manifest["release_sha256"],"Deployment release drift")
+            verify_fresh(self.request["platform_measurement_sha256"])
         verified,_,_=self.verify()
         require(all(verified[k]==self.receipt[k] for k in
                     ("grant_sha256","policy_sha256","request_sha256","contract_sha256","evidence_sha256")),
@@ -177,4 +182,5 @@ class DeploymentSession:
         return {"scope":"PRODUCTION","manifest_sha256":self.manifest_sha256,
                 "request_sha256":self.request_sha256,"reservation_sha256":digest(canonical(self.receipt)),
                 "grant_sha256":self.receipt["grant_sha256"],"checks":dict(self.checks),
+                "platform_measurement_sha256":self.request["platform_measurement_sha256"],
                 "training_admission":"SCOPED_GRANT_VERIFIED_LOCALLY"}
