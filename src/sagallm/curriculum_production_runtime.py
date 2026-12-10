@@ -24,6 +24,9 @@ TOPOLOGY="d073c85030639f84e7879412825b9fe2fb1bcdba2b9eb1631a85f0906bc2f57b"
 TOKENIZER="186566808cb03e328cac9a6b7b384a8d0aefc54ccb83fbe97782a751726682fe"
 MANIFEST="1e9c0ff933c5096cf2d633e81ec0c90498006fab45397a28a4c073fbf181a23a"
 SCHEMA="sagallm-production-runtime-v1"
+PARAMETERS=1722048
+CONTEXT=384
+VOCABULARY=2048
 
 
 def hardware_record():
@@ -67,12 +70,14 @@ class ProductionRuntimeGuard:
                 and contract["parent_checkpoint_sha256"]==profile["parent_checkpoint_sha256"]==PARENT
                 and contract["tokenizer_sha256"]==TOKENIZER and contract["data_manifest_sha256"]==MANIFEST
                 and contract["device"]=="cpu" and contract["dtype"]=="float32"
-                and contract["context"]==384 and contract["tokenizer_vocab_size"]==2048
+                and contract["context"]==CONTEXT and contract["tokenizer_vocab_size"]==VOCABULARY
+                and model.config.max_position_embeddings==CONTEXT
+                and model.config.vocab_size==VOCABULARY
                 and len(contract["trace_plan"])==64 and plan_pin(contract["trace_plan"])==contract["trace_plan_sha256"]
                 and contract["per_update_lr"]==[0.00004]*64,"Production contract scope drift")
         initial=profile["initial_model"]
         require(initial["state_sha256"]==STATE and initial["topology_sha256"]==TOPOLOGY
-                and initial["parameter_count"]==1722048,"Production initial fingerprint drift")
+                and initial["parameter_count"]==PARAMETERS,"Production initial fingerprint drift")
         self.model,self.optimizer=model,optimizer
         self.contract,self.profile=deepcopy(contract),deepcopy(profile)
         self.contract_sha256,self.profile_sha256=expected_contract_sha256,expected_profile_sha256

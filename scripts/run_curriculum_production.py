@@ -45,6 +45,8 @@ def run(args):
             and f6.digest(pins["requirements.lock"])==request["wheel_lock_sha256"],
             "Enrolled wheel lock drift")
     wheels.verify_installed(entries)
+    from sagallm.curriculum_platform_lock import verify_fresh
+    verify_fresh(request["platform_measurement_sha256"])
     profile=read_json(args.profile)
     require(profile_pin(profile)==request["profile_sha256"],"Enrolled runtime profile drift")
     env=profile["environment"]
