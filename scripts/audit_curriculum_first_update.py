@@ -55,6 +55,8 @@ def build(mode):
     torch.use_deterministic_algorithms(True)
     torch.set_float32_matmul_precision("highest")
     threads,mkldnn=MODES[mode]
+    if mode in ("one-off","one-on","two-off","two-on"):
+        torch.set_num_interop_threads(1)
     torch.set_num_threads(threads)
     torch.backends.mkldnn.enabled=mkldnn
     results=[]
