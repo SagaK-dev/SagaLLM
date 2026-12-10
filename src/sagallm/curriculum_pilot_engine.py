@@ -4,13 +4,10 @@ No CLI or production grant acceptance. The existing RuntimeGuard remains
 SYNTHETIC_ONLY; do not manufacture a synthetic contract for real inputs.
 """
 from copy import deepcopy
-import hashlib
 from io import BytesIO
-import json
 import math
 import os
 from pathlib import Path
-import random
 
 import torch
 from torch.nn import functional as F
@@ -18,7 +15,7 @@ from torch.nn import functional as F
 from .curriculum_runtime import RuntimeGuard, model_snapshot, current_rng, optimizer_state_pin
 from .curriculum_update_trace import (CurriculumUpdateTrace, traced_update,
     prepared_entry, verify_trace)
-from .exposure_trace import canonical, digest, require
+from .exposure_trace import canonical, digest, is_sha, require
 from .java_instruction_sft import pack
 
 VALIDATION_STEPS=(0,16,32,48,64)
@@ -111,6 +108,7 @@ def execute_synthetic(model, optimizer, guard, groups, hashes, validation,
              for r,h,e in zip(groups,hashes,plan)]==plan,"Prepared update plan drift")
     train_ids={h for group in hashes for h in group}
     require(len(validation)==len(validation_hashes)>0 and len(set(validation_hashes))==len(validation)
+            and all(is_sha(h) for h in validation_hashes)
             and not train_ids.intersection(validation_hashes),"Validation membership collision")
     # Bind exact evaluation tensors, not just caller-provided row labels.
     val_pin=digest(canonical([{"id":h,"x":r["x"].tolist(),"y":r["y"].tolist()}
@@ -132,6 +130,11 @@ def execute_synthetic(model, optimizer, guard, groups, hashes, validation,
                 if i+1 in VALIDATION_STEPS:
                     validate(i+1)
             trace.stop()
+        receipts={0:guard.profile["initial_model"]["state_sha256"]}
+        receipts.update({e["payload"]["optimizer_returns"]:e["payload"]["model_state_sha256"]
+                         for e in trace.events if e["kind"]=="optimizer_returned"})
+        require(all(r["checkpoint"]["state_sha256"]==receipts[r["step"]] for r in records),
+                "Checkpoint/journal receipt drift")
         journal=verify_trace(output/"updates.jsonl",plan,
             contract_sha256=guard.contract_sha256,expected_lrs=c["per_update_lr"],
             runtime_sha256=guard.profile_sha256)
@@ -149,12 +152,24 @@ def execute_synthetic(model, optimizer, guard, groups, hashes, validation,
                 "validation_tensor_sha256":val_pin,"validation":records,"selected":selected,
                 "journal":journal,"resume_supported":False,"test_scoring":"NOT_RUN",
                 "production_training":False,"training_admission":"NOT_AUTHORIZED"}
-        write_exclusive(output/"complete.json",canonical(report)+b"\n")
+        # Publish only a complete durable report, atomically and without
+        # replacing any existing completion marker. No recovery/resume path.
+        staged=output/".complete.pending"
+        write_exclusive(staged,canonical(report)+b"\n")
+        os.link(staged,output/"complete.json")
+        staged.unlink()
+        fd=os.open(output,os.O_RDONLY|os.O_DIRECTORY)
+        try:os.fsync(fd)
+        finally:os.close(fd)
         return report
     except BaseException:
         # Never mark failed or partially written output complete; no automatic
         # retry/resume even if the last optimizer return appears successful.
         guard.poisoned=True
+        try:
+            (output/"complete.json").unlink(missing_ok=True)
+        except OSError:
+            pass
         try:
             write_exclusive(output/"failed.json",canonical({
                 "status":"INCOMPLETE_DO_NOT_RESUME","observed_guard_updates":guard.next_update,
