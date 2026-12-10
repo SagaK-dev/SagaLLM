@@ -61,7 +61,7 @@ def prepare_optimizer(model, contract, parent, inspect_runtime=None):
             "runtime_proposal":proposed,"actual_training_runtime_binding":"NOT_RUN"}
 
 
-def bind_contract(contract, index, tok, raw):
+def bind_contract(contract, index, tok, raw, *, collect=None):
     require(contract_digest(contract)==contract["contract_sha256"]
             and plan_pin(contract["trace_plan"])==contract["trace_plan_sha256"]
             and contract["optimizer"]==OPTIMIZER and contract["lr_schedule"]==LR
@@ -89,6 +89,8 @@ def bind_contract(contract, index, tok, raw):
                 and meta["tokenizer_vocab_size"]==contract["tokenizer_vocab_size"]
                 and meta["tokenizer_sha256"]==contract["tokenizer_sha256"],
                 "Production encoded group drift")
+        if collect is not None:
+            collect(rows,list(ids))
     return {"seed":contract["seed"],"arm":contract["arm"],
             "contract_sha256":contract["contract_sha256"],
             "schedule_sha256":contract["schedule_sha256"],
@@ -97,11 +99,15 @@ def bind_contract(contract, index, tok, raw):
             "prepared_supervised_tokens":sum(e["supervised_tokens"] for e in plan),
             "optimizer_returns":0}
 
-def build(args, inspect_runtime=None):
+def build(args, inspect_runtime=None, *, selected_contract_sha256=None, capture=None):
     source=f6.archive(args.rehearsal)
     request=f6.review_scope(source,args.contracts)
     contracts=f6.obj(f6.read_bundle(args.contracts,size=f6.F1_SIZE,zip_sha=f6.F1_ZIP,
                   members={f6.F1_MEMBER:f6.F1_SHA})[f6.F1_MEMBER])["contracts"]
+    require((selected_contract_sha256 is None)==(capture is None),"Incomplete selected contract capture")
+    if selected_contract_sha256 is not None:
+        contracts=[c for c in contracts if c["contract_sha256"]==selected_contract_sha256]
+        require(len(contracts)==1,"Unknown production contract")
     inv=rights.inventory(rights.read_report(args.refinement))
     with tempfile.TemporaryDirectory() as tmp:
         root=Path(tmp)
@@ -144,8 +150,24 @@ def build(args, inspect_runtime=None):
             used={h for e in c["trace_plan"] for h in e["row_sha256"]}
             require(len(used&set(candidates))==(16 if c["arm"]==f6.ARMS[1] else 0),
                     "Treatment/control candidate membership drift")
-            binding=bind_contract(c,merged,tok,raw)
-            records.append({**binding,**prepare_optimizer(model,c,parent,inspect_runtime=inspect_runtime)})
+            encoded=[]; hashes=[]
+            def collect(rows,ids):
+                encoded.append(rows); hashes.append(ids)
+            binding=bind_contract(c,merged,tok,raw,collect=collect if capture is not None else None)
+            def inspect(m,o,contract,p):
+                if inspect_runtime is not None:
+                    inspect_runtime(m,o,contract,p)
+                if capture is not None:
+                    # Only the exact canonical Validation split, not TEST.
+                    validation_raw=(data/"validation.jsonl").read_bytes()
+                    val_meta=json.loads(manifest)["files"]["validation"]
+                    proposal=f6.obj(source["fresh-preflight.json"])["evaluation_proposal"]
+                    require(rights.sha(validation_raw)==val_meta["sha256"]==proposal["splits"]["validation"]["file_sha256"],"Validation file drift")
+                    val=[json.loads(line) for line in validation_raw.splitlines()]
+                    val_ids=[inputs.row_hash(row) for row in val]
+                    require(len(val)==len(set(val_ids))==228 and pilot.digest(val_ids)==proposal["splits"]["validation"]["ordered_row_sha256"] and not set(val_ids)&set(merged),"Validation membership drift")
+                    capture(m,o,contract,p,encoded,hashes,val,val_ids,tok,request,proposal)
+            records.append({**binding,**prepare_optimizer(model,c,parent,inspect_runtime=inspect)})
         require(model_snapshot(model)["state_sha256"]==parent["state_sha256"],
                 "Production preparation modified parent")
     return {"schema":"sagallm-curriculum-production-binding-v1",
