@@ -84,8 +84,12 @@ def execute_signed_rehearsal(model,optimizer,guard,groups,hashes,validation,vali
                 "Signed execution scope changed")
         previous=now
         stages[stage]=stages.get(stage,0)+1
+    def lifecycle_report():
+        return {"scope":"SYNTHETIC_ONLY","reservation_sha256":digest(canonical(receipt)),
+                "request_sha256":expected_request_sha256,"checks":dict(stages),
+                "training_admission":"NOT_AUTHORIZED"}
     result=execute_synthetic(model,optimizer,guard,groups,hashes,validation,
-                             validation_hashes,output,lifecycle=lifecycle)
+                             validation_hashes,output,lifecycle=lifecycle,lifecycle_report=lifecycle_report)
     return {"engine":result,"reservation_sha256":digest(canonical(receipt)),
             "request_sha256":expected_request_sha256,"checks":stages,
             "synthetic_only":True,"training_admission":"NOT_AUTHORIZED"}
