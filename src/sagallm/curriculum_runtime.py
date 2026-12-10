@@ -212,28 +212,8 @@ class RuntimeGuard:
         self.poisoned=False
 
     def check(self, model, optimizer, index, *, before_forward, after_step=False):
-        require(not self.poisoned and model is self.model and optimizer is self.optimizer
-                and index==self.next_update and 0<=index<len(self.contract["per_update_lr"]),
-                "Runtime guard identity/update drift")
-        require(contract_digest(self.contract)==self.contract_sha256
-                and profile_pin(self.profile)==self.profile_sha256,
-                "Runtime guard pin drift")
-        require(environment()==self.profile["environment"] and torch.is_grad_enabled()
-                and not torch.is_inference_mode_enabled()
-                and not torch.is_autocast_enabled("cpu"), "Runtime environment drift")
-        check_optimizer(model,optimizer,self.contract["optimizer"],
-                        self.contract["per_update_lr"][index],fresh=(index==0 and before_forward))
-        require(current_rng()==self.profile["rng"], "Runtime RNG drift")
-        actual=model_snapshot(model)
-        require(all(actual[k]==self.profile["initial_model"][k]
-                    for k in ("config","parameter_count","topology_sha256")),
-                "Runtime model topology drift")
-        if not after_step:
-            require(actual["state_sha256"]==self.state_sha256,
-                    "Model state drift between updates")
-            require(optimizer_state_pin(model,optimizer,index)==self.optimizer_sha256,
-                    "AdamW moment state drift")
-        return actual
+        return check_live_state(self,model,optimizer,index,
+                                before_forward=before_forward,after_step=after_step)
 
     def returned(self, model, optimizer, index):
         actual=self.check(model,optimizer,index,before_forward=False,after_step=True)
@@ -241,3 +221,29 @@ class RuntimeGuard:
         self.optimizer_sha256=optimizer_state_pin(model,optimizer,index+1)
         self.next_update+=1
         return {"model_state_sha256":self.state_sha256,"optimizer_state_sha256":self.optimizer_sha256}
+
+
+def check_live_state(self, model, optimizer, index, *, before_forward, after_step=False):
+    require(not self.poisoned and model is self.model and optimizer is self.optimizer
+            and index==self.next_update and 0<=index<len(self.contract["per_update_lr"]),
+            "Runtime guard identity/update drift")
+    require(contract_digest(self.contract)==self.contract_sha256
+            and profile_pin(self.profile)==self.profile_sha256,
+            "Runtime guard pin drift")
+    require(environment()==self.profile["environment"] and torch.is_grad_enabled()
+            and not torch.is_inference_mode_enabled()
+            and not torch.is_autocast_enabled("cpu"), "Runtime environment drift")
+    check_optimizer(model,optimizer,self.contract["optimizer"],
+                    self.contract["per_update_lr"][index],fresh=(index==0 and before_forward))
+    require(current_rng()==self.profile["rng"], "Runtime RNG drift")
+    actual=model_snapshot(model)
+    require(all(actual[k]==self.profile["initial_model"][k]
+                for k in ("config","parameter_count","topology_sha256")),
+            "Runtime model topology drift")
+    if not after_step:
+        require(actual["state_sha256"]==self.state_sha256,
+                "Model state drift between updates")
+        require(optimizer_state_pin(model,optimizer,index)==self.optimizer_sha256,
+                "AdamW moment state drift")
+    return actual
+
