@@ -1,6 +1,8 @@
 """Exercise training-loop and checkpoint paths only with internal synthetic fixtures."""
 from copy import deepcopy
 import json
+import base64
+import subprocess
 from pathlib import Path
 import random
 import tempfile
@@ -14,6 +16,8 @@ from sagallm.curriculum_runtime import (RuntimeGuard, SCHEMA, environment, seed_
     model_snapshot, contract_digest, profile_pin)
 from sagallm.curriculum_update_trace import prepared_entry
 from sagallm.curriculum_pilot_engine import execute_synthetic
+from sagallm import curriculum_signed_rehearsal as signed
+from sagallm import curriculum_training_grant as grant_verifier
 from sagallm.curriculum_production_adapter import run_production_curriculum, TrainingNotAuthorized
 from scripts import audit_curriculum_integrated_rehearsal as fixture
 from scripts.audit_curriculum_execution_contract import OPTIMIZER
@@ -110,6 +114,118 @@ class EngineTests(unittest.TestCase):
             run_production_curriculum(contract_path=Trap(),checkpoint_path=Trap(),
                 dataset_path=Trap(),profile_path=Trap(),grant_path=Trap(),output_path=Trap())
 
+    def signed_inputs(self,root):
+        g=grant_verifier
+        ledger=root/"ledger";ledger.mkdir(mode=0o700)
+        keys={}
+        for role in g.ROLES:
+            key=root/(role+".pem")
+            subprocess.run(["openssl","genpkey","-algorithm","ED25519","-out",str(key)],
+                           check=True,capture_output=True)
+            der=subprocess.check_output(["openssl","pkey","-in",str(key),"-pubout","-outform","DER"])
+            keys[role]=base64.b64encode(der).decode("ascii")
+        policy={"schema":g.POLICY_SCHEMA,"valid_from":"2026-12-01",
+                "valid_until":"2026-12-31","keys":keys}
+        pin=g.digest(g.canonical(policy))
+        request=g.digest(g.canonical(signed.request_for(self.guard,self.val,self.val_hashes)))
+        evidence={k:g.digest(("fixture-"+k).encode()) for k in g.EVIDENCE}
+        grant={"schema":g.GRANT_SCHEMA,"request_sha256":request,
+               "contract_sha256":self.guard.contract_sha256,"evidence":evidence,
+               "valid_from":"2026-12-10","valid_until":"2026-12-12",
+               "purpose":"ONE_PINNED_64_UPDATE_PILOT","decision":"APPROVE_EXACT_SCOPE"}
+        sigs={}
+        for role in g.ROLES:
+            msg=root/(role+".msg")
+            msg.write_bytes(g.signing_message(grant,pin,role))
+            raw=subprocess.check_output(["openssl","pkeyutl","-sign","-rawin","-inkey",
+                  str(root/(role+".pem")),"-in",str(msg)])
+            sigs[role]=base64.b64encode(raw).decode("ascii")
+        envelope={"policy_sha256":pin,"grant_sha256":g.digest(g.canonical(grant)),"signatures":sigs}
+        return {"grant":grant,"envelope":envelope,"policy":policy,"ledger":ledger,
+                "trusted_policy_sha256":pin,"expected_request_sha256":request,
+                "expected_evidence":evidence}
+
+    def run_signed(self,path,inputs,provider):
+        return signed.execute_signed_rehearsal(self.model,self.opt,self.guard,self.groups,self.hashes,
+            self.val,self.val_hashes,path,trusted_revocation_provider=provider,**inputs)
+
+    @staticmethod
+    def snapshot(*,revoked=None,today="2026-12-10"):
+        g=grant_verifier
+        r={"schema":"sagallm-curriculum-revocations-v1","as_of":today,
+           "revoked_policies":[],"revoked_grants":[revoked] if revoked else []}
+        return today,r,g.digest(g.canonical(r))
+
+    def test_signed_complete_and_persisted_lifecycle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);inputs=self.signed_inputs(root);p=root/"run"
+            r=self.run_signed(p,inputs,self.snapshot)
+            self.assertEqual(r["engine"]["journal"]["optimizer_returns"],64)
+            self.assertEqual(r["checks"],{"before_output":1,"before_validation":5,
+                "before_checkpoint":5,"before_forward":64,"before_optimizer":64,
+                "after_optimizer":64,"before_completion":1})
+            self.assertEqual(json.loads((p/"complete.json").read_bytes())["lifecycle"]["checks"],r["checks"])
+            self.assertEqual(r["training_admission"],"NOT_AUTHORIZED")
+            self.assertEqual(len(list(inputs["ledger"].iterdir())),1)
+
+    def test_signed_revocation_before_first_optimizer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);inputs=self.signed_inputs(root);p=root/"run"
+            calls=0
+            def provider():
+                nonlocal calls
+                calls+=1
+                return self.snapshot(revoked=inputs["envelope"]["grant_sha256"] if calls>=6 else None)
+            with patch.object(self.opt,"step",side_effect=AssertionError("step forbidden")):
+                with self.assertRaisesRegex(ValueError,"revoked"):
+                    self.run_signed(p,inputs,provider)
+            self.assertFalse((p/"complete.json").exists())
+            self.assertTrue((p/"failed.json").exists())
+            self.assertEqual(self.guard.next_update,0)
+            self.assertTrue(self.guard.poisoned)
+            self.assertEqual(len(list(inputs["ledger"].iterdir())),1)
+
+    def test_signed_revocation_after_optimizer_is_uncertain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);inputs=self.signed_inputs(root);p=root/"run"
+            calls=0
+            def provider():
+                nonlocal calls
+                calls+=1
+                return self.snapshot(revoked=inputs["envelope"]["grant_sha256"] if calls>=7 else None)
+            with self.assertRaisesRegex(ValueError,"revoked"):
+                self.run_signed(p,inputs,provider)
+            self.assertTrue(self.opt.state)
+            self.assertEqual(self.guard.next_update,0)
+            self.assertFalse((p/"complete.json").exists())
+            events=[json.loads(x) for x in (p/"updates.jsonl").read_text().splitlines()]
+            self.assertEqual(events[-1]["payload"]["reason"],"OPTIMIZER_OUTCOME_UNCERTAIN")
+            self.assertTrue((p/"failed.json").exists())
+
+    def test_signed_mutated_validation_denied_before_reservation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);inputs=self.signed_inputs(root);p=root/"run"
+            self.val[0]["x"][1]=0
+            with self.assertRaisesRegex(ValueError,"request scope drift"):
+                self.run_signed(p,inputs,self.snapshot)
+            self.assertFalse(p.exists())
+            self.assertEqual(list(inputs["ledger"].iterdir()),[])
+
+    def test_signed_missing_marker_stops_before_forward(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);inputs=self.signed_inputs(root);p=root/"run"
+            calls=0
+            def provider():
+                nonlocal calls
+                calls+=1
+                if calls==3:
+                    next(inputs["ledger"].iterdir()).unlink()
+                return self.snapshot()
+            with patch.object(SagaTransformer,"forward",side_effect=AssertionError("forward forbidden")):
+                with self.assertRaises(FileNotFoundError):
+                    self.run_signed(p,inputs,provider)
+            self.assertFalse((p/"complete.json").exists())
+            self.assertEqual(self.guard.next_update,0)
 
 if __name__=="__main__":
     unittest.main()
