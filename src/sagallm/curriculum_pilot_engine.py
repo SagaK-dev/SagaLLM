@@ -73,10 +73,14 @@ def snapshot_checkpoint(model, guard, step, path):
     snap=model_snapshot(model)
     require(step==guard.next_update and snap["state_sha256"]==guard.state_sha256,
             "Checkpoint/update binding drift")
-    payload={"schema":"sagallm-curriculum-synthetic-checkpoint-v1",
+    from .curriculum_production_runtime import EnrolledProductionGuard
+    production=type(guard) is EnrolledProductionGuard
+    payload={"schema":("sagallm-curriculum-production-checkpoint-v1" if production else "sagallm-curriculum-synthetic-checkpoint-v1"),
              "config":snap["config"],"model":model.state_dict(),
              "step":step,"contract_sha256":guard.contract_sha256,
              "runtime_sha256":guard.profile_sha256,"model_state_sha256":snap["state_sha256"]}
+    if production:
+        payload["reservation_sha256"]=guard.reservation_sha256
     buf=BytesIO()
     torch.save(payload,buf)
     raw=buf.getvalue()
@@ -107,6 +111,27 @@ def execute_synthetic(model, optimizer, guard, groups, hashes, validation,
     require(type(guard) is RuntimeGuard and guard.contract["arm"]=="synthetic"
             and guard.profile["scope"]=="SYNTHETIC_ONLY" and guard.next_update==0
             and not guard.poisoned,"Only fresh synthetic runtime permitted")
+    return _execute(model,optimizer,guard,groups,hashes,validation,validation_hashes,output,
+                    lifecycle=lifecycle,lifecycle_report=lifecycle_report)
+
+
+def execute_enrolled(model,optimizer,guard,groups,hashes,validation,validation_hashes,output):
+    from .curriculum_production_runtime import EnrolledProductionGuard
+    require(type(guard) is EnrolledProductionGuard,"Expected enrolled production guard")
+    guard.verify_binding()
+    require(len(validation)==228 and validation_pin(validation,validation_hashes)==
+            guard.session.request["validation_tensor_sha256"],"Approved Validation tensor drift")
+    return _execute(model,optimizer,guard,groups,hashes,validation,validation_hashes,output,
+                    lifecycle=guard.session.check,lifecycle_report=guard.session.report)
+
+
+def _execute(model,optimizer,guard,groups,hashes,validation,validation_hashes,output,
+             *,lifecycle=None,lifecycle_report=None):
+    from .curriculum_production_runtime import EnrolledProductionGuard, hardware_pin
+    production=type(guard) is EnrolledProductionGuard
+    require(production or type(guard) is RuntimeGuard,"Unknown runtime guard")
+    reservation=guard.reservation_sha256 if production else None
+    admission="SCOPED_GRANT_VERIFIED_LOCALLY" if production else "NOT_AUTHORIZED"
     require(model is guard.model and optimizer is guard.optimizer,"Engine runtime identity drift")
     guard.check(model,optimizer,0,before_forward=True)
     require((lifecycle is None)==(lifecycle_report is None),"Incomplete lifecycle binding")
@@ -141,6 +166,9 @@ def execute_synthetic(model, optimizer, guard, groups, hashes, validation,
                 and optimizer_state_pin(model,optimizer,step)==guard.optimizer_sha256,
                 "Engine boundary state drift")
         check_optimizer(model,optimizer,c["optimizer"],c["per_update_lr"][min(step,63)],fresh=(step==0))
+        if production:
+            guard.verify_binding()
+            require(hardware_pin()==guard.profile["hardware_sha256"],"Production hardware drift")
     def validate(step):
         check_stage("before_validation",step)
         boundary(step)
@@ -153,7 +181,7 @@ def execute_synthetic(model, optimizer, guard, groups, hashes, validation,
         validate(0)
         with CurriculumUpdateTrace(output/"updates.jsonl",plan,
                 contract_sha256=guard.contract_sha256,expected_lrs=c["per_update_lr"],
-                runtime_sha256=guard.profile_sha256) as trace:
+                runtime_sha256=guard.profile_sha256,reservation_sha256=reservation) as trace:
             for i,(rows,ids) in enumerate(zip(groups,hashes)):
                 traced_update(model,optimizer,trace,rows,ids,runtime_guard=guard,
                               lifecycle_check=check_stage if lifecycle is not None else None)
@@ -167,7 +195,7 @@ def execute_synthetic(model, optimizer, guard, groups, hashes, validation,
                 "Checkpoint/journal receipt drift")
         journal=verify_trace(output/"updates.jsonl",plan,
             contract_sha256=guard.contract_sha256,expected_lrs=c["per_update_lr"],
-            runtime_sha256=guard.profile_sha256)
+            runtime_sha256=guard.profile_sha256,reservation_sha256=reservation)
         require(journal["optimizer_returns"]==64 and journal["stop_reason"]=="PLAN_COMPLETE"
                 and [r["step"] for r in records]==list(VALIDATION_STEPS)
                 and guard.next_update==64
@@ -179,11 +207,11 @@ def execute_synthetic(model, optimizer, guard, groups, hashes, validation,
         check_stage("before_completion",64)
         boundary(64)
         selected=min(records,key=lambda r:(r["loss"],r["step"]))
-        report={"schema":"sagallm-curriculum-synthetic-engine-v1",
-                "status":"SYNTHETIC_COMPLETE","contract_sha256":guard.contract_sha256,
+        report={"schema":("sagallm-curriculum-production-engine-v1" if production else "sagallm-curriculum-synthetic-engine-v1"),
+                "status":"PRODUCTION_COMPLETE" if production else "SYNTHETIC_COMPLETE","contract_sha256":guard.contract_sha256,
                 "validation_tensor_sha256":val_pin,"validation":records,"selected":selected,
                 "journal":journal,"resume_supported":False,"test_scoring":"NOT_RUN",
-                "production_training":False,"training_admission":"NOT_AUTHORIZED"}
+                "production_training":production,"training_admission":admission}
         if lifecycle is not None:
             report["lifecycle_checked"]=True
             report["lifecycle"]=lifecycle_report()
@@ -208,7 +236,7 @@ def execute_synthetic(model, optimizer, guard, groups, hashes, validation,
         try:
             write_exclusive(output/"failed.json",canonical({
                 "status":"INCOMPLETE_DO_NOT_RESUME","observed_guard_updates":guard.next_update,
-                "optimizer_outcome":"REQUIRES_TRACE_REVIEW","training_admission":"NOT_AUTHORIZED"})+b"\n")
+                "optimizer_outcome":"REQUIRES_TRACE_REVIEW","training_admission":admission})+b"\n")
         except OSError:
             pass
         raise
