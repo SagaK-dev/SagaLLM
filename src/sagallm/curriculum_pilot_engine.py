@@ -12,7 +12,8 @@ from pathlib import Path
 import torch
 from torch.nn import functional as F
 
-from .curriculum_runtime import RuntimeGuard, model_snapshot, current_rng, optimizer_state_pin
+from .curriculum_runtime import (RuntimeGuard, model_snapshot, current_rng, optimizer_state_pin, environment,
+    contract_digest, profile_pin, check_optimizer)
 from .curriculum_update_trace import (CurriculumUpdateTrace, traced_update,
     prepared_entry, verify_trace)
 from .exposure_trace import canonical, digest, is_sha, require
@@ -96,7 +97,7 @@ def validation_pin(rows,hashes):
 
 
 def execute_synthetic(model, optimizer, guard, groups, hashes, validation,
-                      validation_hashes, output, *, lifecycle=None):
+                      validation_hashes, output, *, lifecycle=None, lifecycle_report=None):
     """Full 64-step engine, with validation snapshots and fail-closed stops.
 
     Only internally generated synthetic fixture data may be used in CI.
@@ -108,6 +109,7 @@ def execute_synthetic(model, optimizer, guard, groups, hashes, validation,
             and not guard.poisoned,"Only fresh synthetic runtime permitted")
     require(model is guard.model and optimizer is guard.optimizer,"Engine runtime identity drift")
     guard.check(model,optimizer,0,before_forward=True)
+    require((lifecycle is None)==(lifecycle_report is None),"Incomplete lifecycle binding")
     c=guard.contract
     require(len(groups)==len(hashes)==len(c["trace_plan"])==64,
             "Expected complete 64-update plan")
@@ -131,10 +133,20 @@ def execute_synthetic(model, optimizer, guard, groups, hashes, validation,
     output=Path(output)
     output.mkdir(mode=0o700)
     records=[]
+    def boundary(step):
+        require(not guard.poisoned and step==guard.next_update
+                and contract_digest(c)==guard.contract_sha256 and profile_pin(guard.profile)==guard.profile_sha256
+                and environment()==guard.profile["environment"] and current_rng()==guard.profile["rng"]
+                and model_snapshot(model)["state_sha256"]==guard.state_sha256
+                and optimizer_state_pin(model,optimizer,step)==guard.optimizer_sha256,
+                "Engine boundary state drift")
+        check_optimizer(model,optimizer,c["optimizer"],c["per_update_lr"][min(step,63)],fresh=(step==0))
     def validate(step):
         check_stage("before_validation",step)
+        boundary(step)
         values=score_validation(model,validation)
         check_stage("before_checkpoint",step)
+        boundary(step)
         checkpoint=snapshot_checkpoint(model,guard,step,output/f"step-{step:02d}.pt")
         records.append({"step":step,**values,"checkpoint":checkpoint})
     try:
@@ -165,6 +177,7 @@ def execute_synthetic(model, optimizer, guard, groups, hashes, validation,
             p=output/r["checkpoint"]["filename"]
             require(digest(p.read_bytes())==r["checkpoint"]["sha256"],"Saved checkpoint drift")
         check_stage("before_completion",64)
+        boundary(64)
         selected=min(records,key=lambda r:(r["loss"],r["step"]))
         report={"schema":"sagallm-curriculum-synthetic-engine-v1",
                 "status":"SYNTHETIC_COMPLETE","contract_sha256":guard.contract_sha256,
@@ -173,6 +186,7 @@ def execute_synthetic(model, optimizer, guard, groups, hashes, validation,
                 "production_training":False,"training_admission":"NOT_AUTHORIZED"}
         if lifecycle is not None:
             report["lifecycle_checked"]=True
+            report["lifecycle"]=lifecycle_report()
         # Publish only a complete durable report, atomically and without
         # replacing any existing completion marker. No recovery/resume path.
         staged=output/".complete.pending"
