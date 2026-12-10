@@ -9,6 +9,7 @@ on:
       - 'src/sagallm/config.py'
       - 'src/sagallm/exposure_trace.py'
       - 'scripts/*curriculum*.py'
+      - 'src/sagallm/curriculum_platform_lock.py'
       - 'tests/test_curriculum_*.py'
       - 'docs/CURRICULUM_PRODUCTION_ENTRY.md'
       - 'docs/CURRICULUM_FIXED_HOST.md'
@@ -53,15 +54,12 @@ jobs:
           mkdir "$RUNNER_TEMP/f10-wheels"
           python -m pip download --only-binary=:all: --require-hashes --no-deps --dest "$RUNNER_TEMP/f10-wheels" --index-url https://download.pytorch.org/whl/cpu -r "$pins/torch.lock"
           python -m pip download --only-binary=:all: --require-hashes --no-deps --dest "$RUNNER_TEMP/f10-wheels" --index-url https://pypi.org/simple -r "$pins/pypi.lock"
-          python -m venv "$RUNNER_TEMP/f10-venv"
-          py="$RUNNER_TEMP/f10-venv/bin/python"
-          "$py" -m pip install --no-index --find-links "$RUNNER_TEMP/f10-wheels" --require-hashes --no-deps -r "$pins/requirements.lock"
-          "$py" -m pip check
-          "$py" -m scripts.audit_curriculum_wheel_lock --wheelhouse "$RUNNER_TEMP/f10-wheels" --lock "$pins/requirements.lock" --manifest "$pins/wheels.json" --verify
+          python -m scripts.prepare_curriculum_fixed_venv --archive "$RUNNER_TEMP/f10-inputs/f4.zip" --wheelhouse "$RUNNER_TEMP/f10-wheels" --output "$RUNNER_TEMP/f11-platform"
+          cp "$RUNNER_TEMP/f11-platform/platform-candidate.json" f10-evidence/platform-candidate.json
       - name: Confirm production CLI refuses before reading nonexistent inputs
         run: |
           set -euo pipefail
-          py="$RUNNER_TEMP/f10-venv/bin/python"
+          py="$RUNNER_TEMP/f11-platform/venv/bin/python"
           args=()
           for n in enrollment grant profile rehearsal contracts refinement parent f4 wheelhouse; do
             args+=("--$n" "/nonexistent/f10-$n")
@@ -74,13 +72,13 @@ jobs:
       - name: Verify selected production preparation without forward or optimizer step
         run: |
           set -euo pipefail
-          py="$RUNNER_TEMP/f10-venv/bin/python"
+          py="$RUNNER_TEMP/f11-platform/venv/bin/python"
           root="$RUNNER_TEMP/f10-inputs"
           "$py" -m scripts.audit_curriculum_selected_preparation --rehearsal "$root/rehearsal.zip" --contracts "$root/contracts.zip" --refinement "$root/refinement.zip" --parent "$root/parent.zip" --output f10-evidence/selected-preparation.json
       - name: Synthetic and cryptographic regression tests
         run: |
           set -euo pipefail
-          py="$RUNNER_TEMP/f10-venv/bin/python"
+          py="$RUNNER_TEMP/f11-platform/venv/bin/python"
           for test in test_curriculum_production_enrollment.py test_curriculum_pilot_engine.py test_curriculum_training_grant.py test_curriculum_runtime.py test_curriculum_update_trace.py; do
             "$py" -m unittest discover -s tests -p "$test" -v 2>&1 | tee "f10-evidence/${test%.py}.log"
           done
@@ -89,7 +87,7 @@ jobs:
       - name: Measure platform and compare separate synthetic processes on the same host
         run: |
           set -euo pipefail
-          py="$RUNNER_TEMP/f10-venv/bin/python"
+          py="$RUNNER_TEMP/f11-platform/venv/bin/python"
           "$py" -m scripts.audit_curriculum_fixed_host --output f10-evidence/fixed-host
           find f10-evidence -type f -print0 | sort -z | xargs -0 sha256sum
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
