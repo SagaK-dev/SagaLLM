@@ -1,4 +1,4 @@
-name: SagaLLM curriculum integrated rehearsal
+name: SagaLLM curriculum integrated rehearsal and f6 evidence audit
 on:
   pull_request:
     paths:
@@ -9,6 +9,8 @@ on:
       - 'src/sagallm/java_instruction_sft.py'
       - 'src/sagallm/exposure_trace.py'
       - 'tests/test_curriculum_integrated_rehearsal.py'
+      - 'tests/test_curriculum_f6.py'
+      - 'docs/CURRICULUM_F6.md'
       - 'docs/CURRICULUM_INTEGRATED_REHEARSAL.md'
       - '.github/workflows/audit-curriculum-integrated-rehearsal.yml'
   workflow_dispatch:
@@ -38,10 +40,18 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/f5-inputs" f5-evidence
-          for spec in f4:16259381542 admission:15977113777 refinement:15288796645 parent:14743051466; do
+          for spec in f4:16259381542 f5:16259184406 contracts:15970118410 admission:15977113777 refinement:15288796645 parent:14743051466; do
             gh api "repos/SagaK-dev/SagaLLM/actions/artifacts/${spec#*:}/zip" > "$RUNNER_TEMP/f5-inputs/${spec%:*}.zip"
           done
           unset GH_TOKEN GITHUB_TOKEN
+          python -m scripts.audit_curriculum_f6 --archive "$RUNNER_TEMP/f5-inputs/f5.zip" --contracts "$RUNNER_TEMP/f5-inputs/contracts.zip" --output f5-evidence/archived-rehearsal-audit.json
+          python -m unittest discover -s tests -p test_curriculum_f6.py -v
+          if python -m scripts.audit_curriculum_f6 --archive /nonexistent --contracts /nonexistent --output "$RUNNER_TEMP/f6-denied.json" --require-executable > "$RUNNER_TEMP/f6-denied.log" 2>&1; then
+            echo "ERROR: unauthorized execution admitted"
+            exit 1
+          fi
+          grep -F 'f6 BLOCKED: training not authorized' "$RUNNER_TEMP/f6-denied.log"
+          test ! -e "$RUNNER_TEMP/f6-denied.json"
           python -m scripts.audit_curriculum_f5_evidence extract --archive "$RUNNER_TEMP/f5-inputs/f4.zip" --output "$RUNNER_TEMP/f5-pins"
       - name: Replay exact archived wheel lock without version resolution
         run: |
@@ -79,10 +89,12 @@ jobs:
             "$py" -m unittest discover -s tests -p "$test" -v
           done
           "$py" -m scripts.audit_curriculum_integrated_rehearsal --output f5-evidence/synthetic-rehearsal.json --trace-dir f5-evidence/synthetic-traces
+          "$py" -m scripts.audit_curriculum_f6 --archive "$RUNNER_TEMP/f5-inputs/f5.zip" --contracts "$RUNNER_TEMP/f5-inputs/contracts.zip" --fresh f5-evidence --output f5-evidence/f6-audit.json
           find f5-evidence -type f -print0 | sort -z | xargs -0 sha256sum
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # observed v4
+        if: ${{ !cancelled() }}
         with:
-          name: curriculum-integrated-rehearsal-metadata
+          name: curriculum-f6-rehearsal-evidence
           path: f5-evidence/
           if-no-files-found: error
           retention-days: 90
