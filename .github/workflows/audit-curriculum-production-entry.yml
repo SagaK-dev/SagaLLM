@@ -1,4 +1,4 @@
-name: SagaLLM curriculum production entry preflight
+name: SagaLLM curriculum enrolled execution and fixed-host preflight
 on:
   pull_request:
     paths:
@@ -11,6 +11,8 @@ on:
       - 'scripts/*curriculum*.py'
       - 'tests/test_curriculum_*.py'
       - 'docs/CURRICULUM_PRODUCTION_ENTRY.md'
+      - 'docs/CURRICULUM_FIXED_HOST.md'
+      - 'docs/JAVA_BENCHMARK_REVIEW_HANDOFF.md'
       - '.github/workflows/audit-curriculum-production-entry.yml'
   workflow_dispatch:
 permissions:
@@ -20,7 +22,7 @@ jobs:
   audit:
     if: github.repository == 'SagaK-dev/SagaLLM' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       PYTHONPATH: src
       OMP_NUM_THREADS: '2'
@@ -82,11 +84,18 @@ jobs:
           for test in test_curriculum_production_enrollment.py test_curriculum_pilot_engine.py test_curriculum_training_grant.py test_curriculum_runtime.py test_curriculum_update_trace.py; do
             "$py" -m unittest discover -s tests -p "$test" -v 2>&1 | tee "f10-evidence/${test%.py}.log"
           done
-          sha256sum f10-evidence/*
+          "$py" -m unittest discover -s tests -p test_curriculum_enrolled_execution.py -v 2>&1 | tee f10-evidence/test_curriculum_enrolled_execution.log
+          "$py" -m unittest discover -s tests -p test_curriculum_platform_lock.py -v 2>&1 | tee f10-evidence/test_curriculum_platform_lock.log
+      - name: Measure platform and compare separate synthetic processes on the same host
+        run: |
+          set -euo pipefail
+          py="$RUNNER_TEMP/f10-venv/bin/python"
+          "$py" -m scripts.audit_curriculum_fixed_host --output f10-evidence/fixed-host
+          find f10-evidence -type f -print0 | sort -z | xargs -0 sha256sum
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
-          name: curriculum-production-entry-preflight
+          name: curriculum-enrolled-fixed-host-preflight
           path: f10-evidence/
           if-no-files-found: error
           retention-days: 90
