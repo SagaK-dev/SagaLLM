@@ -5,6 +5,8 @@ check remains deny-first. The preflight check shares the model and AdamW
 invariants with the synthetic RuntimeGuard.
 """
 from copy import deepcopy
+from pathlib import Path
+import os
 
 import torch
 
@@ -22,6 +24,27 @@ TOPOLOGY="d073c85030639f84e7879412825b9fe2fb1bcdba2b9eb1631a85f0906bc2f57b"
 TOKENIZER="186566808cb03e328cac9a6b7b384a8d0aefc54ccb83fbe97782a751726682fe"
 MANIFEST="1e9c0ff933c5096cf2d633e81ec0c90498006fab45397a28a4c073fbf181a23a"
 SCHEMA="sagallm-production-runtime-v1"
+
+
+def hardware_record():
+    fields={}
+    p=Path("/proc/cpuinfo")
+    if p.is_file():
+        wanted={"vendor_id","cpu family","model","model name","stepping","flags"}
+        for line in p.read_text().splitlines():
+            if not line.strip():break
+            k,sep,v=line.partition(":")
+            if sep and k.strip() in wanted:fields[k.strip()]=v.strip()
+    require(set(fields)=={"vendor_id","cpu family","model","model name","stepping","flags"},
+            "CPU identity not established")
+    return {"cpu":fields,"cpu_capability":torch.backends.cpu.get_cpu_capability(),
+            "torch_build":torch.__config__.show(),"torch_parallel":torch.__config__.parallel_info(),
+            "dispatch_environment":{k:os.environ.get(k) for k in
+                ("ATEN_CPU_CAPABILITY","MKL_CBWR","MKL_ENABLE_INSTRUCTIONS","ONEDNN_MAX_CPU_ISA",
+                 "DNNL_MAX_CPU_ISA","OMP_DYNAMIC","MKL_DYNAMIC")}}
+
+def hardware_pin():
+    return digest(canonical(hardware_record()))
 
 
 class ProductionRuntimeGuard:
@@ -64,6 +87,7 @@ class ProductionRuntimeGuard:
         require(not self.poisoned and self.next_update==0,"Production guard is not fresh")
         require(contract_digest(self.contract)==self.contract_sha256
                 and profile_pin(self.profile)==self.profile_sha256,"Production guard pin drift")
+        require(self.profile["hardware_sha256"]==hardware_pin(),"Production hardware fingerprint drift")
         require(self.profile["environment"]==environment()
                 and torch.are_deterministic_algorithms_enabled()
                 and not torch.is_deterministic_algorithms_warn_only_enabled()
