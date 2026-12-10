@@ -1,0 +1,179 @@
+"""Guarded training-loop implementation, currently exercisable only in synthetic CI.
+
+No CLI or production grant acceptance. The existing RuntimeGuard remains
+SYNTHETIC_ONLY; do not manufacture a synthetic contract for real inputs.
+"""
+from copy import deepcopy
+from io import BytesIO
+import math
+import os
+from pathlib import Path
+
+import torch
+from torch.nn import functional as F
+
+from .curriculum_runtime import RuntimeGuard, model_snapshot, current_rng, optimizer_state_pin
+from .curriculum_update_trace import (CurriculumUpdateTrace, traced_update,
+    prepared_entry, verify_trace)
+from .exposure_trace import canonical, digest, is_sha, require
+from .java_instruction_sft import pack
+
+VALIDATION_STEPS=(0,16,32,48,64)
+
+
+def score_validation(model, rows):
+    """Token-weighted cross entropy; never changes training RNG or parameters."""
+    require(type(rows) is list and 0<len(rows)<=228,"Invalid validation coverage")
+    before=model_snapshot(model)
+    rng=current_rng()
+    total=0.0; count=0
+    model.eval()
+    try:
+        with torch.inference_mode():
+            for i in range(0,len(rows),4):
+                batch=rows[i:i+4]
+                for row in batch:
+                    x,y=row["x"],row["y"]
+                    require(x.dtype==y.dtype==torch.long and x.ndim==y.ndim==1
+                            and x.shape==y.shape and 0<x.numel()<=model.config.max_position_embeddings
+                            and x.device.type==y.device.type=="cpu",
+                            "Invalid validation row")
+                    n=int((y!=-100).sum())
+                    require(n==row["response_tokens"] and n>0
+                            and bool((y[:-n]==-100).all()) and bool((y[-n:]!=-100).all())
+                            and int(y[-1])==2 and int(x[0])==1
+                            and bool(((x>=0)&(x<model.config.vocab_size)).all())
+                            and bool(((y==-100)|((y>=0)&(y<model.config.vocab_size))).all())
+                            and bool((y[:-1][y[:-1]!=-100]==x[1:][y[:-1]!=-100]).all()),
+                            "Invalid validation mask or token identity")
+                x,y=pack(batch)
+                loss=F.cross_entropy(model(x).logits.reshape(-1,model.config.vocab_size),
+                    y.reshape(-1),ignore_index=-100,reduction="sum")
+                require(bool(torch.isfinite(loss)),"Nonfinite validation loss")
+                total+=float(loss)
+                count+=int((y!=-100).sum())
+    finally:
+        model.train()
+    require(count>0 and math.isfinite(total) and before==model_snapshot(model)
+            and rng==current_rng(),"Validation modified runtime or invalid loss")
+    return {"loss":total/count,"supervised_tokens":count}
+
+
+def write_exclusive(path, raw):
+    """Exclusive durable file; incomplete directory is never a resumable run."""
+    with Path(path).open("xb") as handle:
+        require(handle.write(raw)==len(raw),"Short output write")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def snapshot_checkpoint(model, guard, step, path):
+    """Model tensors only, no optimizer/RNG resume state."""
+    snap=model_snapshot(model)
+    require(step==guard.next_update and snap["state_sha256"]==guard.state_sha256,
+            "Checkpoint/update binding drift")
+    payload={"schema":"sagallm-curriculum-synthetic-checkpoint-v1",
+             "config":snap["config"],"model":model.state_dict(),
+             "step":step,"contract_sha256":guard.contract_sha256,
+             "runtime_sha256":guard.profile_sha256,"model_state_sha256":snap["state_sha256"]}
+    buf=BytesIO()
+    torch.save(payload,buf)
+    raw=buf.getvalue()
+    # Verify the same bytes before persistence, without restoring optimizer or RNG.
+    loaded=torch.load(BytesIO(raw),map_location="cpu",weights_only=True)
+    require(loaded["step"]==step and set(loaded["model"])==set(payload["model"])
+            and all(torch.equal(t.view(torch.int32),loaded["model"][k].view(torch.int32))
+                    for k,t in payload["model"].items()),"Checkpoint roundtrip drift")
+    write_exclusive(path,raw)
+    return {"filename":Path(path).name,"sha256":digest(raw),"state_sha256":snap["state_sha256"]}
+
+
+def execute_synthetic(model, optimizer, guard, groups, hashes, validation,
+                      validation_hashes, output):
+    """Full 64-step engine, with validation snapshots and fail-closed stops.
+
+    Only internally generated synthetic fixture data may be used in CI.
+    The caller owns fixtures; this is not a sandbox or authorization token.
+    No TEST input, resume, publication or production input loader is exposed.
+    """
+    require(type(guard) is RuntimeGuard and guard.contract["arm"]=="synthetic"
+            and guard.profile["scope"]=="SYNTHETIC_ONLY" and guard.next_update==0
+            and not guard.poisoned,"Only fresh synthetic runtime permitted")
+    c=guard.contract
+    require(len(groups)==len(hashes)==len(c["trace_plan"])==64,
+            "Expected complete 64-update plan")
+    plan=c["trace_plan"]
+    # Validate all packed inputs before first forward or output creation.
+    require([prepared_entry(r,h,e["microbatch_size"])[0]
+             for r,h,e in zip(groups,hashes,plan)]==plan,"Prepared update plan drift")
+    train_ids={h for group in hashes for h in group}
+    require(len(validation)==len(validation_hashes)>0 and len(set(validation_hashes))==len(validation)
+            and all(is_sha(h) for h in validation_hashes)
+            and not train_ids.intersection(validation_hashes),"Validation membership collision")
+    # Bind exact evaluation tensors, not just caller-provided row labels.
+    val_pin=digest(canonical([{"id":h,"x":r["x"].tolist(),"y":r["y"].tolist()}
+                               for h,r in zip(validation_hashes,validation)]))
+    output=Path(output)
+    output.mkdir(mode=0o700)
+    records=[]
+    def validate(step):
+        values=score_validation(model,validation)
+        checkpoint=snapshot_checkpoint(model,guard,step,output/f"step-{step:02d}.pt")
+        records.append({"step":step,**values,"checkpoint":checkpoint})
+    try:
+        validate(0)
+        with CurriculumUpdateTrace(output/"updates.jsonl",plan,
+                contract_sha256=guard.contract_sha256,expected_lrs=c["per_update_lr"],
+                runtime_sha256=guard.profile_sha256) as trace:
+            for i,(rows,ids) in enumerate(zip(groups,hashes)):
+                traced_update(model,optimizer,trace,rows,ids,runtime_guard=guard)
+                if i+1 in VALIDATION_STEPS:
+                    validate(i+1)
+            trace.stop()
+        receipts={0:guard.profile["initial_model"]["state_sha256"]}
+        receipts.update({e["payload"]["optimizer_returns"]:e["payload"]["model_state_sha256"]
+                         for e in trace.events if e["kind"]=="optimizer_returned"})
+        require(all(r["checkpoint"]["state_sha256"]==receipts[r["step"]] for r in records),
+                "Checkpoint/journal receipt drift")
+        journal=verify_trace(output/"updates.jsonl",plan,
+            contract_sha256=guard.contract_sha256,expected_lrs=c["per_update_lr"],
+            runtime_sha256=guard.profile_sha256)
+        require(journal["optimizer_returns"]==64 and journal["stop_reason"]=="PLAN_COMPLETE"
+                and [r["step"] for r in records]==list(VALIDATION_STEPS)
+                and guard.next_update==64
+                and optimizer_state_pin(model,optimizer,64)==guard.optimizer_sha256,
+                "Incomplete engine result")
+        for r in records:
+            p=output/r["checkpoint"]["filename"]
+            require(digest(p.read_bytes())==r["checkpoint"]["sha256"],"Saved checkpoint drift")
+        selected=min(records,key=lambda r:(r["loss"],r["step"]))
+        report={"schema":"sagallm-curriculum-synthetic-engine-v1",
+                "status":"SYNTHETIC_COMPLETE","contract_sha256":guard.contract_sha256,
+                "validation_tensor_sha256":val_pin,"validation":records,"selected":selected,
+                "journal":journal,"resume_supported":False,"test_scoring":"NOT_RUN",
+                "production_training":False,"training_admission":"NOT_AUTHORIZED"}
+        # Publish only a complete durable report, atomically and without
+        # replacing any existing completion marker. No recovery/resume path.
+        staged=output/".complete.pending"
+        write_exclusive(staged,canonical(report)+b"\n")
+        os.link(staged,output/"complete.json")
+        staged.unlink()
+        fd=os.open(output,os.O_RDONLY|os.O_DIRECTORY)
+        try:os.fsync(fd)
+        finally:os.close(fd)
+        return report
+    except BaseException:
+        # Never mark failed or partially written output complete; no automatic
+        # retry/resume even if the last optimizer return appears successful.
+        guard.poisoned=True
+        try:
+            (output/"complete.json").unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            write_exclusive(output/"failed.json",canonical({
+                "status":"INCOMPLETE_DO_NOT_RESUME","observed_guard_updates":guard.next_update,
+                "optimizer_outcome":"REQUIRES_TRACE_REVIEW","training_admission":"NOT_AUTHORIZED"})+b"\n")
+        except OSError:
+            pass
+        raise
