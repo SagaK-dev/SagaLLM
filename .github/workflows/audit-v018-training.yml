@@ -15,24 +15,42 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
-          python-version: '3.11'
+          python-version: '3.11.18'
       - name: Test and recount archived report
         run: |
           python -m unittest discover -s tests -p test_audit_v018_training.py
           python -m scripts.audit_v018_training
       - name: Check historical artifact bytes (same-repository PR or manual)
-        if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+        if: github.repository == 'SagaK-dev/SagaLLM' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -eu
-          tmp=$(mktemp -d)
-          trap 'rm -rf "$tmp"' EXIT
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/v018-originals"
+          mkdir -m 700 "$tmp"
           gh api repos/SagaK-dev/SagaLLM/actions/artifacts/14738368209/zip > "$tmp/parent.zip"
           gh api repos/SagaK-dev/SagaLLM/actions/artifacts/14743051466/zip > "$tmp/output.zip"
-          python -m scripts.audit_v018_training --parent-zip "$tmp/parent.zip" --output-zip "$tmp/output.zip"
+      - name: Audit original bytes without API credentials
+        if: github.repository == 'SagaK-dev/SagaLLM' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+        run: |
+          set -euo pipefail
+          unset GH_TOKEN GITHUB_TOKEN
+          tmp="$RUNNER_TEMP/v018-originals"
+          mkdir -m 700 v018-audit-evidence
+          python -m scripts.audit_v018_training --parent-zip "$tmp/parent.zip" --output-zip "$tmp/output.zip" | tee v018-audit-evidence/report.json
+          sha256sum v018-audit-evidence/report.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.repository == 'SagaK-dev/SagaLLM' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+        with:
+          name: v018-historical-audit-report
+          path: v018-audit-evidence/report.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Remove downloaded model archives
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/v018-originals"
