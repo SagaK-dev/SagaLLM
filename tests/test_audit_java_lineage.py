@@ -1,4 +1,8 @@
 import copy
+import hashlib
+from pathlib import Path
+import tempfile
+import zipfile
 import unittest
 from scripts import audit_java_lineage as a
 
@@ -22,3 +26,21 @@ class LineageTests(unittest.TestCase):
             changed[index][key] = value
             with self.assertRaises(ValueError):
                 a.links(*changed)
+
+    def test_json_and_weights_share_pinned_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "original.zip"
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("report", b'{"step":1}')
+                z.writestr("duplicate", b'{"step":1,"step":2}')
+                z.writestr("huge", b" " * (1024 * 1024 + 1))
+                z.writestr("weights", b"opaque")
+            pin = hashlib.sha256(path.read_bytes()).hexdigest()
+            with a.pinned_zip(path, pin) as z:
+                self.assertEqual(a.read_json_member(z, "report")[0], {"step": 1})
+                a.verify_members(z, {"weights": hashlib.sha256(b"opaque").hexdigest()})
+                for member in ("duplicate", "huge", "missing"):
+                    with self.subTest(member=member), self.assertRaises(ValueError):
+                        a.read_json_member(z, member)
+            with self.assertRaises(ValueError):
+                a.read_json(path, "0" * 64, "report")

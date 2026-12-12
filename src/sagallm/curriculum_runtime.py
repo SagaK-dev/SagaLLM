@@ -51,12 +51,23 @@ def current_rng():
             "torch_cpu_sha256": digest(bytes(torch.get_rng_state().tolist()))}
 
 
+def _hash_fp32(h, header, value):
+    """Preserve the length-prefixed header and little-endian float32 byte order."""
+    h.update(struct.pack("<I", len(header)))
+    h.update(header)
+    flat = value.detach().contiguous().view(-1)
+    for i in range(0, flat.numel(), 65536):
+        chunk = flat[i:i+65536].tolist()
+        h.update(struct.pack(f"<{len(chunk)}f", *chunk))
+
+
 def model_snapshot(model):
     require(type(model) is SagaTransformer and type(model.config) is ModelConfig,
             "Unexpected model class/configuration")
     params = list(model.parameters())
-    require(params and model.config.parameter_count() == sum(p.numel() for p in params)
-            and 0 < sum(p.numel() for p in params) <= MAX_PARAMETERS
+    count = sum(p.numel() for p in params)
+    require(params and model.config.parameter_count() == count
+            and 0 < count <= MAX_PARAMETERS
             and all(p.device.type == "cpu" and p.dtype == torch.float32
                     and p.requires_grad for p in params), "Invalid model parameters")
     require(all(m.training for m in model.modules()), "Model not in training mode")
@@ -70,13 +81,7 @@ def model_snapshot(model):
         require(value.device.type == "cpu" and value.dtype == torch.float32
                 and bool(torch.isfinite(value).all()), "Invalid model state tensor")
         desc = {"name": name, "shape": list(value.shape), "dtype": "float32"}
-        header = canonical(desc)
-        h.update(struct.pack("<I", len(header)))
-        h.update(header)
-        flat = value.detach().contiguous().view(-1)
-        for i in range(0, flat.numel(), 65536):
-            chunk = flat[i:i+65536].tolist()
-            h.update(struct.pack("<"+"f"*len(chunk), *chunk))
+        _hash_fp32(h, canonical(desc), value)
         layout.append(desc)
     aliases = {}
     for name, p in model.named_parameters(remove_duplicate=False):
@@ -87,7 +92,7 @@ def model_snapshot(model):
                                  "max_context","rope_theta","eps","in_features","out_features",
                                  "num_embeddings","embedding_dim") if hasattr(m,k)}]
                             for name,m in model.named_modules()]}
-    return {"config": model.config.to_dict(), "parameter_count": sum(p.numel() for p in params),
+    return {"config": model.config.to_dict(), "parameter_count": count,
             "topology_sha256": digest(canonical(topology)), "state_sha256": h.hexdigest()}
 
 
@@ -136,13 +141,7 @@ def optimizer_state_pin(model, optimizer, step):
                     and bool(torch.isfinite(value).all()), "Invalid AdamW moment")
             if key=="exp_avg_sq":
                 require(bool((value>=0).all()), "Negative AdamW second moment")
-            header=canonical([name,key,list(value.shape),step])
-            h.update(struct.pack("<I",len(header)))
-            h.update(header)
-            flat=value.detach().contiguous().view(-1)
-            for i in range(0,flat.numel(),65536):
-                chunk=flat[i:i+65536].tolist()
-                h.update(struct.pack("<"+"f"*len(chunk),*chunk))
+            _hash_fp32(h, canonical([name, key, list(value.shape), step]), value)
     return h.hexdigest()
 
 
@@ -216,11 +215,17 @@ class RuntimeGuard:
                                 before_forward=before_forward,after_step=after_step)
 
     def returned(self, model, optimizer, index):
-        actual=self.check(model,optimizer,index,before_forward=False,after_step=True)
-        self.state_sha256=actual["state_sha256"]
-        self.optimizer_sha256=optimizer_state_pin(model,optimizer,index+1)
-        self.next_update+=1
-        return {"model_state_sha256":self.state_sha256,"optimizer_state_sha256":self.optimizer_sha256}
+        return record_optimizer_return(self, model, optimizer, index)
+
+
+def record_optimizer_return(guard, model, optimizer, index):
+    # Dispatch through the concrete guard, including enrolled session checks.
+    actual = guard.check(model, optimizer, index, before_forward=False, after_step=True)
+    optimizer_sha = optimizer_state_pin(model, optimizer, index + 1)
+    guard.state_sha256 = actual["state_sha256"]
+    guard.optimizer_sha256 = optimizer_sha
+    guard.next_update += 1
+    return {"model_state_sha256": guard.state_sha256, "optimizer_state_sha256": optimizer_sha}
 
 
 def check_live_state(self, model, optimizer, index, *, before_forward, after_step=False):
