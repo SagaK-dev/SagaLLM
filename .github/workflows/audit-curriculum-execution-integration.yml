@@ -2,6 +2,7 @@ name: SagaLLM curriculum signed execution integration
 on:
   pull_request:
     paths:
+      - 'scripts/ci/replay-wheels.sh'
       - 'src/sagallm/curriculum_*.py'
       - 'src/sagallm/java_curriculum_*.py'
       - 'src/sagallm/java_instruction_sft.py'
@@ -56,19 +57,8 @@ jobs:
             exit 1
           fi
           test ! -e "$root/denied.json"
-          python -m scripts.audit_curriculum_f5_evidence extract --archive "$root/f4.zip" --output "$RUNNER_TEMP/f9-pins"
       - name: Install archived exact wheels
-        run: |
-          set -euo pipefail
-          pins="$RUNNER_TEMP/f9-pins"
-          mkdir "$RUNNER_TEMP/f9-wheels"
-          python -m pip download --only-binary=:all: --require-hashes --no-deps --dest "$RUNNER_TEMP/f9-wheels" --index-url https://download.pytorch.org/whl/cpu -r "$pins/torch.lock"
-          python -m pip download --only-binary=:all: --require-hashes --no-deps --dest "$RUNNER_TEMP/f9-wheels" --index-url https://pypi.org/simple -r "$pins/pypi.lock"
-          python -m venv "$RUNNER_TEMP/f9-venv"
-          py="$RUNNER_TEMP/f9-venv/bin/python"
-          "$py" -m pip install --no-index --find-links "$RUNNER_TEMP/f9-wheels" --require-hashes --no-deps -r "$pins/requirements.lock"
-          "$py" -m pip check
-          "$py" -m scripts.audit_curriculum_wheel_lock --wheelhouse "$RUNNER_TEMP/f9-wheels" --lock "$pins/requirements.lock" --manifest "$pins/wheels.json" --verify
+        run: bash scripts/ci/replay-wheels.sh "$RUNNER_TEMP/f9"
       - name: Exercise signed synthetic execution and failure boundaries
         run: |
           set -euo pipefail

@@ -2,6 +2,7 @@ name: SagaLLM curriculum production adapter audit
 on:
   pull_request:
     paths:
+      - 'scripts/ci/replay-wheels.sh'
       - 'scripts/audit_curriculum_production_binding.py'
       - 'scripts/audit_curriculum_replay_drift.py'
       - 'scripts/audit_curriculum_first_update.py'
@@ -47,19 +48,8 @@ jobs:
           done
           unset GH_TOKEN GITHUB_TOKEN
           python -m scripts.audit_curriculum_replay_drift --original "$RUNNER_TEMP/f7-inputs/f5.zip" --diagnostic "$RUNNER_TEMP/f7-inputs/drift.zip" --output f7-evidence/cross-run-drift.json
-          python -m scripts.audit_curriculum_f5_evidence extract --archive "$RUNNER_TEMP/f7-inputs/f4.zip" --output "$RUNNER_TEMP/f7-pins"
       - name: Install exact archived wheels
-        run: |
-          set -euo pipefail
-          pins="$RUNNER_TEMP/f7-pins"
-          mkdir "$RUNNER_TEMP/f7-wheels"
-          python -m pip download --only-binary=:all: --require-hashes --no-deps --dest "$RUNNER_TEMP/f7-wheels" --index-url https://download.pytorch.org/whl/cpu -r "$pins/torch.lock"
-          python -m pip download --only-binary=:all: --require-hashes --no-deps --dest "$RUNNER_TEMP/f7-wheels" --index-url https://pypi.org/simple -r "$pins/pypi.lock"
-          python -m venv "$RUNNER_TEMP/f7-venv"
-          py="$RUNNER_TEMP/f7-venv/bin/python"
-          "$py" -m pip install --no-index --find-links "$RUNNER_TEMP/f7-wheels" --require-hashes --no-deps -r "$pins/requirements.lock"
-          "$py" -m pip check
-          "$py" -m scripts.audit_curriculum_wheel_lock --wheelhouse "$RUNNER_TEMP/f7-wheels" --lock "$pins/requirements.lock" --manifest "$pins/wheels.json" --verify
+        run: bash scripts/ci/replay-wheels.sh "$RUNNER_TEMP/f7"
       - name: Validate production input bindings without training
         run: |
           set -euo pipefail
