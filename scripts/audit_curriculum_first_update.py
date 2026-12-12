@@ -51,6 +51,20 @@ MODES={"single":(1,False),"two":(2,True),
        "one-off":(1,False),"one-on":(1,True),"two-off":(2,False),"two-on":(2,True)}
 
 
+def make_trial(seed):
+    """Share the fixed model, AdamW options and update groups with the CPU probe."""
+    torch.manual_seed(71)
+    model = SagaTransformer(fixture.CFG)
+    opt = torch.optim.AdamW(
+        model.parameters(), lr=fixture.LR, betas=(0.9, 0.999), eps=1e-8,
+        weight_decay=0.01, amsgrad=False, maximize=False, foreach=False,
+        fused=False, capturable=False, differentiable=False)
+    torch.manual_seed(seed)
+    random.seed(seed)
+    groups, _ = fixture.fixtures(seed)
+    return model, opt, groups
+
+
 def build(mode):
     torch.use_deterministic_algorithms(True)
     torch.set_float32_matmul_precision("highest")
@@ -61,13 +75,7 @@ def build(mode):
     torch.backends.mkldnn.enabled=mkldnn
     results=[]
     for seed in fixture.SEEDS:
-        torch.manual_seed(71)
-        model=SagaTransformer(fixture.CFG)
-        opt=torch.optim.AdamW(model.parameters(),lr=0.00004,betas=(0.9,0.999),eps=1e-8,
-            weight_decay=0.01,amsgrad=False,maximize=False,foreach=False,fused=False,
-            capturable=False,differentiable=False)
-        torch.manual_seed(seed);random.seed(seed)
-        groups,_=fixture.fixtures(seed)
+        model, opt, groups = make_trial(seed)
         rows=groups[0]
         initial=model_snapshot(model)["state_sha256"]
         result=backward_response_group(model,rows,expected_tokens=sum(r["response_tokens"] for r in rows),

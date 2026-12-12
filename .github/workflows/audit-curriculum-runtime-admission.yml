@@ -4,6 +4,8 @@ on:
     paths:
       - 'scripts/ci/replay-wheels.sh'
       - 'scripts/audit_curriculum_*.py'
+      - 'scripts/diagnose_adamw.py'
+      - 'tests/test_adamw_diagnostic.py'
       - 'src/sagallm/curriculum_*.py'
       - 'src/sagallm/model.py'
       - 'src/sagallm/config.py'
@@ -98,6 +100,17 @@ jobs:
         with:
           name: curriculum-controlled-matrix-${{ matrix.host }}
           path: controlled-matrix/
+          if-no-files-found: error
+          retention-days: 90
+      - name: Trace synthetic AdamW operations separately from the admission checks
+        env:
+          ATEN_CPU_CAPABILITY: avx2
+          MKL_CBWR: COMPATIBLE
+        run: '"$RUNNER_TEMP/f8-venv/bin/python" -m scripts.diagnose_adamw --output adamw.json'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: adamw-steps-${{ matrix.host }}
+          path: adamw.json
           if-no-files-found: error
           retention-days: 90
   compare:
