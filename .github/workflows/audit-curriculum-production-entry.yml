@@ -2,6 +2,7 @@ name: SagaLLM curriculum deployment handoff preflight
 on:
   pull_request:
     paths:
+      - 'scripts/ci/replay-wheels.sh'
       - 'src/sagallm/curriculum_*.py'
       - 'src/sagallm/java_curriculum_*.py'
       - 'src/sagallm/java_instruction_sft.py'
@@ -48,14 +49,10 @@ jobs:
           done
           unset GH_TOKEN GITHUB_TOKEN
           python -m scripts.audit_curriculum_f11_evidence --archive "$RUNNER_TEMP/f10-inputs/f11.zip" --cross-host "$RUNNER_TEMP/f10-inputs/cross-host.zip" --output f10-evidence/f11-verified.json
-          python -m scripts.audit_curriculum_f5_evidence extract --archive "$RUNNER_TEMP/f10-inputs/f4.zip" --output "$RUNNER_TEMP/f10-pins"
       - name: Replay pinned wheels
         run: |
           set -euo pipefail
-          pins="$RUNNER_TEMP/f10-pins"
-          mkdir "$RUNNER_TEMP/f10-wheels"
-          python -m pip download --only-binary=:all: --require-hashes --no-deps --dest "$RUNNER_TEMP/f10-wheels" --index-url https://download.pytorch.org/whl/cpu -r "$pins/torch.lock"
-          python -m pip download --only-binary=:all: --require-hashes --no-deps --dest "$RUNNER_TEMP/f10-wheels" --index-url https://pypi.org/simple -r "$pins/pypi.lock"
+          bash scripts/ci/replay-wheels.sh "$RUNNER_TEMP/f10" --download-only
           python -m scripts.prepare_curriculum_fixed_venv --archive "$RUNNER_TEMP/f10-inputs/f4.zip" --wheelhouse "$RUNNER_TEMP/f10-wheels" --output "$RUNNER_TEMP/f11-platform"
           cp "$RUNNER_TEMP/f11-platform/platform-candidate.json" f10-evidence/platform-candidate.json
       - name: Confirm production CLI refuses before reading nonexistent inputs

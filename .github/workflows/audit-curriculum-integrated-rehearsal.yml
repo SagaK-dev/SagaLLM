@@ -2,6 +2,7 @@ name: SagaLLM curriculum integrated rehearsal and f6 evidence audit
 on:
   pull_request:
     paths:
+      - 'scripts/ci/replay-wheels.sh'
       - 'scripts/audit_curriculum_*.py'
       - 'src/sagallm/curriculum_*.py'
       - 'src/sagallm/model.py'
@@ -52,19 +53,12 @@ jobs:
           fi
           grep -F 'f6 BLOCKED: training not authorized' "$RUNNER_TEMP/f6-denied.log"
           test ! -e "$RUNNER_TEMP/f6-denied.json"
-          python -m scripts.audit_curriculum_f5_evidence extract --archive "$RUNNER_TEMP/f5-inputs/f4.zip" --output "$RUNNER_TEMP/f5-pins"
       - name: Replay exact archived wheel lock without version resolution
         run: |
           set -euo pipefail
-          mkdir "$RUNNER_TEMP/f5-wheels"
+          bash scripts/ci/replay-wheels.sh "$RUNNER_TEMP/f5"
           pins="$RUNNER_TEMP/f5-pins"
-          python -m pip download --only-binary=:all: --require-hashes --no-deps --dest "$RUNNER_TEMP/f5-wheels" --index-url https://download.pytorch.org/whl/cpu -r "$pins/torch.lock"
-          python -m pip download --only-binary=:all: --require-hashes --no-deps --dest "$RUNNER_TEMP/f5-wheels" --index-url https://pypi.org/simple -r "$pins/pypi.lock"
-          python -m venv "$RUNNER_TEMP/f5-venv"
           py="$RUNNER_TEMP/f5-venv/bin/python"
-          "$py" -m pip install --no-index --find-links "$RUNNER_TEMP/f5-wheels" --require-hashes --no-deps -r "$pins/requirements.lock"
-          "$py" -m pip check
-          "$py" -m scripts.audit_curriculum_wheel_lock --wheelhouse "$RUNNER_TEMP/f5-wheels" --lock "$pins/requirements.lock" --manifest "$pins/wheels.json" --verify
           "$py" -m pip freeze --all > f5-evidence/installed.txt
           cmp "$pins/installed.txt" f5-evidence/installed.txt
           {
