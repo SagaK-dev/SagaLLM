@@ -1,0 +1,70 @@
+name: Bounded AMD synthetic replay
+on:
+  pull_request:
+    types: [opened]
+    paths:
+      - '.github/workflows/amd-synthetic-trial.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  sample:
+    if: github.repository == 'SagaK-dev/SagaLLM' && github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2, 3, 4, 5, 6]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      PYTHONHASHSEED: '0'
+      PYTHONPATH: src
+    steps:
+      - id: cpu
+        name: Record the allocated CPU before selecting AMD
+        run: |
+          set -euo pipefail
+          grep -m1 '^model name' /proc/cpuinfo | tee -a "$GITHUB_STEP_SUMMARY"
+          if grep -qE '^vendor_id[[:space:]]*:[[:space:]]*AuthenticAMD$' /proc/cpuinfo; then
+            echo "amd=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo 'AMD trial NOT_RUN for this allocation' | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        if: steps.cpu.outputs.amd == 'yes'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        if: steps.cpu.outputs.amd == 'yes'
+        with:
+          python-version: '3.11.18'
+      - name: Fetch wheel lock archive
+        if: steps.cpu.outputs.amd == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16259381542/zip" > "$RUNNER_TEMP/f4.zip"
+      - name: Replay locked native and restricted CPU profiles on synthetic data
+        if: steps.cpu.outputs.amd == 'yes'
+        run: |
+          set -euo pipefail
+          python -m scripts.audit_curriculum_f5_evidence extract --archive "$RUNNER_TEMP/f4.zip" --output "$RUNNER_TEMP/pins"
+          bash scripts/ci/replay-wheels.sh "$RUNNER_TEMP/pins" "$RUNNER_TEMP/wheels" "$RUNNER_TEMP/venv"
+          py="$RUNNER_TEMP/venv/bin/python"
+          for profile in native controlled; do
+            if [[ "$profile" == controlled ]]; then
+              export ATEN_CPU_CAPABILITY=avx2 MKL_CBWR=COMPATIBLE
+            fi
+            "$py" -m scripts.audit_curriculum_runtime_matrix run --output "$profile"
+            "$py" -m scripts.audit_curriculum_runtime_matrix candidate --output "$profile"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: steps.cpu.outputs.amd == 'yes'
+        with:
+          name: amd-trial-${{ matrix.slot }}
+          path: |
+            native/
+            controlled/
+          if-no-files-found: error
+          retention-days: 90
