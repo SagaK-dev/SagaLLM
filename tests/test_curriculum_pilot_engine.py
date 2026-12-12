@@ -1,6 +1,7 @@
 """Exercise training-loop and checkpoint paths only with internal synthetic fixtures."""
 from copy import deepcopy
 import json
+import os
 import base64
 import subprocess
 from pathlib import Path
@@ -76,6 +77,38 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(r["training_admission"],"NOT_AUTHORIZED")
             with self.assertRaisesRegex(ValueError,"fresh synthetic"):
                 self.run_engine(p)
+
+    def test_completion_collision_keeps_existing_marker(self):
+        def concurrent_link(staged, target):
+            target.write_bytes(b"another writer")
+            raise FileExistsError(target)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "run"
+            with patch("sagallm.curriculum_pilot_engine.os.link", side_effect=concurrent_link):
+                with self.assertRaises(FileExistsError):
+                    self.run_engine(p)
+            self.assertTrue(self.guard.poisoned)
+            self.assertEqual((p / "complete.json").read_bytes(), b"another writer")
+            self.assertEqual(json.loads((p / "failed.json").read_bytes())["status"],
+                             "INCOMPLETE_DO_NOT_RESUME")
+
+    def test_failed_directory_sync_removes_own_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "run"
+            complete = p / "complete.json"
+            sync = os.fsync
+
+            def fail_once(fd):
+                if complete.exists():
+                    raise OSError("directory sync failed")
+                sync(fd)
+
+            with patch("sagallm.curriculum_pilot_engine.os.fsync", side_effect=fail_once):
+                with self.assertRaisesRegex(OSError, "directory sync failed"):
+                    self.run_engine(p)
+            self.assertFalse(complete.exists())
+            self.assertTrue((p / "failed.json").exists())
 
     def test_plan_mutation_rejected_before_output(self):
         self.groups[0][0]["x"][1]=31

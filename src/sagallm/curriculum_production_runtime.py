@@ -11,7 +11,8 @@ import os
 import torch
 
 from .curriculum_runtime import (contract_digest, profile_pin, environment, seed_state,
-    current_rng, model_snapshot, check_optimizer, optimizer_state_pin, check_live_state)
+    current_rng, model_snapshot, check_optimizer, optimizer_state_pin, check_live_state,
+    record_optimizer_return)
 from .curriculum_update_trace import plan_pin, prepared_entry
 from .exposure_trace import canonical, digest, is_sha, require
 from .curriculum_production_adapter import TrainingNotAuthorized
@@ -102,9 +103,11 @@ class ProductionRuntimeGuard:
                 and not torch.is_autocast_enabled("cpu"),"Production runtime environment drift")
         require(current_rng()==self.profile["rng"]==seed_state(self.contract["seed"]),
                 "Production seed/RNG drift")
-        require(model_snapshot(self.model)==self.profile["initial_model"],
-                "Production model state drift")
-        self.inspect_live(self.model,self.optimizer,0,before_forward=True)
+        # At step zero compare the entire snapshot, including topology and the
+        # independently tracked state pin. No second pass over the parameters.
+        snapshot = model_snapshot(self.model)
+        require(snapshot == self.profile["initial_model"]
+                and snapshot["state_sha256"] == self.state_sha256, "Production model state drift")
         options=check_optimizer(self.model,self.optimizer,self.contract["optimizer"],
                                 self.contract["per_update_lr"][0],fresh=True)
         require(optimizer_state_pin(self.model,self.optimizer,0)==self.optimizer_sha256,
@@ -165,8 +168,4 @@ class EnrolledProductionGuard(ProductionRuntimeGuard):
                                  after_step=after_step)
 
     def returned(self,model,optimizer,index):
-        actual=self.check(model,optimizer,index,before_forward=False,after_step=True)
-        self.state_sha256=actual["state_sha256"]
-        self.optimizer_sha256=optimizer_state_pin(model,optimizer,index+1)
-        self.next_update+=1
-        return {"model_state_sha256":self.state_sha256,"optimizer_state_sha256":self.optimizer_sha256}
+        return record_optimizer_return(self, model, optimizer, index)

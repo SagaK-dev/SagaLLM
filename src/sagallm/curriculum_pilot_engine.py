@@ -1,9 +1,7 @@
-"""Guarded training-loop implementation, currently exercisable only in synthetic CI.
+"""Guarded training loop for synthetic tests and separately enrolled sessions.
 
-No CLI or production grant acceptance. The existing RuntimeGuard remains
-SYNTHETIC_ONLY; do not manufacture a synthetic contract for real inputs.
+The synthetic RuntimeGuard never authorizes a production update.
 """
-from copy import deepcopy
 from io import BytesIO
 import math
 import os
@@ -180,6 +178,8 @@ def _execute(model,optimizer,guard,groups,hashes,validation,validation_hashes,ou
         boundary(step)
         checkpoint=snapshot_checkpoint(model,guard,step,output/f"step-{step:02d}.pt")
         records.append({"step":step,**values,"checkpoint":checkpoint})
+    complete = output / "complete.json"
+    published = None
     try:
         validate(0)
         with CurriculumUpdateTrace(output/"updates.jsonl",plan,
@@ -222,7 +222,9 @@ def _execute(model,optimizer,guard,groups,hashes,validation,validation_hashes,ou
         # replacing any existing completion marker. No recovery/resume path.
         staged=output/".complete.pending"
         write_exclusive(staged,canonical(report)+b"\n")
-        os.link(staged,output/"complete.json")
+        marker = staged.lstat()
+        os.link(staged, complete)
+        published = marker
         staged.unlink()
         fd=os.open(output,os.O_RDONLY|os.O_DIRECTORY)
         try:os.fsync(fd)
@@ -233,7 +235,9 @@ def _execute(model,optimizer,guard,groups,hashes,validation,validation_hashes,ou
         # retry/resume even if the last optimizer return appears successful.
         guard.poisoned=True
         try:
-            (output/"complete.json").unlink(missing_ok=True)
+            # A collision or a later replacement belongs to another writer.
+            if published is not None and os.path.samestat(published, complete.lstat()):
+                complete.unlink()
         except OSError:
             pass
         try:

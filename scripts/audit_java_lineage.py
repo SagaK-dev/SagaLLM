@@ -3,10 +3,9 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-import zipfile
 from scripts.audit_v018_training import (
     BASE, BEST, TOKENIZER, DATA, PARENT_ZIP, OUTPUT_ZIP, REPORT, LAST,
-    audit_zip, audit_report, require, unique_object, MAX_BYTES, digest,
+    checked_member, pinned_zip, require, unique_object, verify_members,
 )
 
 ROOT_ZIP = "e64f49de36921c07c4db543451e543e93b128567d3311dfea0bb4d1243917769"
@@ -20,18 +19,14 @@ SOURCES = {
 }
 
 
-def read_json(path, pin, member):
-    require(path.is_file() and not path.is_symlink() and path.stat().st_size <= MAX_BYTES,
-            "Invalid archive")
-    with path.open("rb") as f:
-        require(digest(f) == pin, "Archive pin mismatch")
-        f.seek(0)
-        with zipfile.ZipFile(f) as z:
-            rows = [x for x in z.infolist() if x.filename == member]
-            require(len(rows) == 1 and 0 < rows[0].file_size <= 1024 * 1024,
-                    "Missing or oversized JSON")
-            raw = z.read(rows[0])
+def read_json_member(z, member):
+    raw = z.read(checked_member(z, member, 1024 * 1024))
     return json.loads(raw, object_pairs_hook=unique_object), hashlib.sha256(raw).hexdigest()
+
+
+def read_json(path, pin, member):
+    with pinned_zip(path, pin) as z:
+        return read_json_member(z, member)
 
 
 def links(root, mid, end, public_manifest, public_sha, mid_manifest_sha):
@@ -59,21 +54,26 @@ def links(root, mid, end, public_manifest, public_sha, mid_manifest_sha):
 
 
 def audit(root_zip, mid_zip, end_zip):
-    root, root_report_sha = read_json(root_zip, ROOT_ZIP, "java-model/train-report.json")
-    mid, mid_report_sha = read_json(mid_zip, PARENT_ZIP, "java-sft-model/train-report.json")
-    end, end_report_sha = read_json(end_zip, OUTPUT_ZIP, "java-context-model/train-report.json")
-    public, public_sha = read_json(root_zip, ROOT_ZIP, "java-corpus/manifest.json")
-    _, mid_sha = read_json(mid_zip, PARENT_ZIP, "java-sft-data/manifest.json")
-    require(end_report_sha == REPORT, "Final report mismatch")
+    with pinned_zip(root_zip, ROOT_ZIP) as z:
+        root, root_report_sha = read_json_member(z, "java-model/train-report.json")
+        public, public_sha = read_json_member(z, "java-corpus/manifest.json")
+        verify_members(z, {"java-model/java-best.pt": ROOT,
+                           "java-model/java-last.pt": root["last_checkpoint_sha256"],
+                           "java-model/tokenizer.json": TOKENIZER})
+    with pinned_zip(mid_zip, PARENT_ZIP) as z:
+        mid, mid_report_sha = read_json_member(z, "java-sft-model/train-report.json")
+        _, mid_sha = read_json_member(z, "java-sft-data/manifest.json")
+        verify_members(z, {"java-sft-model/java-sft-best.pt": BASE,
+                           "java-sft-model/java-sft-last.pt": MID_LAST,
+                           "java-sft-model/tokenizer.json": TOKENIZER})
+    with pinned_zip(end_zip, OUTPUT_ZIP) as z:
+        end, end_report_sha = read_json_member(z, "java-context-model/train-report.json")
+        require(end_report_sha == REPORT, "Final report mismatch")
+        verify_members(z, {"java-context-model/java-sft-best.pt": BEST,
+                           "java-context-model/java-sft-last.pt": LAST,
+                           "java-context-model/tokenizer.json": TOKENIZER,
+                           "java-context-data/manifest.json": DATA})
     result = links(root, mid, end, public, public_sha, mid_sha)
-    audit_zip(root_zip, ROOT_ZIP, {"java-model/java-best.pt": ROOT,
-        "java-model/java-last.pt": root["last_checkpoint_sha256"],
-        "java-model/tokenizer.json": TOKENIZER})
-    audit_zip(mid_zip, PARENT_ZIP, {"java-sft-model/java-sft-best.pt": BASE,
-        "java-sft-model/java-sft-last.pt": MID_LAST, "java-sft-model/tokenizer.json": TOKENIZER})
-    audit_zip(end_zip, OUTPUT_ZIP, {"java-context-model/java-sft-best.pt": BEST,
-        "java-context-model/java-sft-last.pt": LAST, "java-context-model/tokenizer.json": TOKENIZER,
-        "java-context-data/manifest.json": DATA})
     result["report_sha256"] = [root_report_sha, mid_report_sha, end_report_sha]
     result["run_ids"] = [44981937649, 44982940959, 44994208434]
     return result

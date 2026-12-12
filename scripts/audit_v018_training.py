@@ -1,5 +1,6 @@
 """Audit the pinned historical v0.18 SFT run without loading weights or running Java."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -132,7 +133,9 @@ def recount(p):
             "java_behavior": "NOT_RUN", "model_selection_permitted": False}
 
 
-def audit_zip(path, archive_pin, members):
+@contextmanager
+def pinned_zip(path, archive_pin):
+    """Read metadata and members through the same verified file descriptor."""
     require(path.is_file() and not path.is_symlink() and path.stat().st_size <= MAX_BYTES,
             "Invalid archive")
     with path.open("rb") as stream:
@@ -140,12 +143,26 @@ def audit_zip(path, archive_pin, members):
         stream.seek(0)
         with zipfile.ZipFile(stream) as z:
             require(len(z.infolist()) <= 32, "Too many archive members")
-            for name, pin in members.items():
-                rows = [x for x in z.infolist() if x.filename == name]
-                require(len(rows) == 1 and not rows[0].is_dir()
-                        and 0 < rows[0].file_size <= MAX_BYTES, "Missing or invalid member")
-                with z.open(rows[0]) as member:
-                    require(digest(member) == pin, "Member byte pin mismatch")
+            require(len(set(z.namelist())) == len(z.infolist()), "Duplicate archive member")
+            yield z
+
+
+def checked_member(z, name, limit=MAX_BYTES):
+    require(name in z.namelist(), "Missing archive member")
+    info = z.getinfo(name)
+    require(not info.is_dir() and 0 < info.file_size <= limit, "Invalid member size")
+    return info
+
+
+def verify_members(z, members):
+    for name, pin in members.items():
+        with z.open(checked_member(z, name)) as member:
+            require(digest(member) == pin, "Member byte pin mismatch")
+
+
+def audit_zip(path, archive_pin, members):
+    with pinned_zip(path, archive_pin) as z:
+        verify_members(z, members)
 
 
 def main():
