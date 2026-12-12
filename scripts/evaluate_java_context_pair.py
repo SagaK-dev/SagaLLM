@@ -8,53 +8,38 @@ import argparse
 import json
 from pathlib import Path
 
-import torch
-
+from sagallm import java_instruction_sft as sft
 from sagallm.java_diverse_corpus import verify_java_diverse_corpus
-from sagallm.java_instruction_sft import (
-    V017_SFT_BEST_SHA256, V016_TOKENIZER_SHA256, _validate_base,
-    extend_rope_context, heldout_compilation, compile_heldout_references, read_split,
-    restore_verified_base_weights, sha_file,
-)
 from sagallm.model import SagaTransformer
 from sagallm.tokenization import load_tokenizer
-from sagallm.training import checkpoint_load
+from sagallm.training import restore_checkpoint
 
 
 def evaluate(base: Path, best: Path, tokenizer_file: Path, dataset: Path,
              *, cases: int = 8) -> dict:
     if not 1 <= cases <= 12:
         raise ValueError("Cases must be between 1 and 12")
+    state, original, best_state, config = sft.load_pinned_context_pair(base, best, tokenizer_file)
     verify_java_diverse_corpus(dataset)
-    state, original, base_sha, tokenizer_sha = _validate_base(
-        base, tokenizer_file, require_pinned=True,
-        pinned_checkpoint_sha256=V017_SFT_BEST_SHA256)
-    if tokenizer_sha != V016_TOKENIZER_SHA256:
-        raise ValueError("Unexpected tokenizer")
-    if not best.is_file() or best.is_symlink() or best.stat().st_size > 90 * 1024 * 1024:
-        raise ValueError("Missing or unsafe best checkpoint")
     tokenizer = load_tokenizer(tokenizer_file)
-    config = extend_rope_context(original, 384)
-    rows, counts = read_split(dataset, "test", tokenizer, 384,
-                              original_context=original.max_position_embeddings)
+    rows, counts = sft.read_split(dataset, "test", tokenizer, config.max_position_embeddings,
+                                  original_context=original.max_position_embeddings)
+    if len(rows) < cases:
+        raise ValueError("Too few accepted test examples for the paired comparison")
     # Validate benchmark reference sources independently of generated output.
     # Do not use test references for checkpoint or decoding hyperparameter selection.
-    references = compile_heldout_references(rows, max_cases=cases)
+    references = sft.compile_heldout_references(rows, max_cases=cases)
     model = SagaTransformer(config)
     model.eval()
-    restore_verified_base_weights(model, state, original)
-    baseline = heldout_compilation(model, tokenizer, rows, max_cases=cases)
-    # checkpoint_load enforces config compatibility; reject unexpected weights.
-    checkpoint_load(best, model)
-    if model.config != config:
-        raise ValueError("Best checkpoint has unexpected context")
-    model.eval()
-    selected = heldout_compilation(model, tokenizer, rows, max_cases=cases)
+    sft.restore_verified_base_weights(model, state, original)
+    baseline = sft.heldout_compilation(model, tokenizer, rows, max_cases=cases)
+    restore_checkpoint(best_state, model)
+    selected = sft.heldout_compilation(model, tokenizer, rows, max_cases=cases)
     return {
         "status": "PAIRED_COMPILE_ONLY",
-        "baseline_sha256": base_sha,
-        "best_sha256": sha_file(best),
-        "tokenizer_sha256": tokenizer_sha,
+        "baseline_sha256": sft.V017_SFT_BEST_SHA256,
+        "best_sha256": sft.V018_SFT_BEST_SHA256,
+        "tokenizer_sha256": sft.V016_TOKENIZER_SHA256,
         "test_split": counts,
         "reference_compilation": references,
         "base": baseline,

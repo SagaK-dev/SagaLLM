@@ -9,7 +9,9 @@ from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import replace
 import hashlib
+from io import BytesIO
 import json
+import math
 from pathlib import Path
 import random
 import re
@@ -21,9 +23,10 @@ import torch
 from .config import ModelConfig
 from .exposure_trace import ExposureTrace, SCHEMA as EXPOSURE_SCHEMA, traced_sft_step, verify_trace
 from .exposure_source_binding import replay_source_binding
-from .sft_lr_schedule import validate_schedule, step_lr, group_lr
+from .sft_lr_schedule import validate_schedule, step_lr
 from .java_diverse_corpus import verify_java_diverse_corpus
-from .model import SagaTransformer
+from .model import SagaTransformer, evaluation_mode
+from .shards import sha256_file as sha_file
 from .tokenization import load_tokenizer
 from .training import checkpoint_load, checkpoint_save, verify_checkpoint_tokenizer
 from .java_vibe import _compile
@@ -36,15 +39,8 @@ V016_BASE_BEST_SHA256 = '96005da938d3317fe2ba5185b71cdbb6ed2fee6bc4b9c39e370006d
 V016_TOKENIZER_SHA256 = '186566808cb03e328cac9a6b7b384a8d0aefc54ccb83fbe97782a751726682fe'
 # SHA-256 from the completed v0.17 GitHub Actions SFT experiment (best step 100).
 V017_SFT_BEST_SHA256 = 'a17268d80ff443e4a0347f3a29df433556506f13537c78ce282836fa8fe4e5f9'
+V018_SFT_BEST_SHA256 = '9802e848f0abea9979623f461b5e63cd7aed838acd087d06b20d747db1e2a0fc'
 REQUEST_PATTERN = re.compile(r'User request \(data\):\n([^\n]+)\nCurrent source \(data\):\n', re.M)
-
-
-def sha_file(path: str | Path) -> str:
-    h = hashlib.sha256()
-    with Path(path).open('rb') as fh:
-        for block in iter(lambda: fh.read(1024*1024), b''):
-            h.update(block)
-    return h.hexdigest()
 
 
 def compact_prompt(task: str) -> str:
@@ -139,28 +135,45 @@ def pack(items:list[dict]) -> tuple[torch.Tensor,torch.Tensor]:
     return x,y
 
 
-def response_loss(model:SagaTransformer,items:list[dict], batch_size:int=6)->float:
-    if not items:raise ValueError('No scored examples')
-    before=model.training;model.eval();loss_sum=0.;n=0
-    with torch.inference_mode():
-        for i in range(0,len(items),batch_size):
-            x,y=pack(items[i:i+batch_size]);tokens=int((y!=-100).sum())
-            loss=model(x,labels=y).loss
-            loss_sum+=float(loss)*tokens;n+=tokens
-    model.train(before)
-    return loss_sum/n
+def response_loss(model: SagaTransformer, items: list[dict], batch_size: int = 6) -> float:
+    if not items:
+        raise ValueError("No scored examples")
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    loss_sum = 0.0
+    count = 0
+    with evaluation_mode(model):
+        for i in range(0, len(items), batch_size):
+            x, y = pack(items[i:i + batch_size])
+            tokens = int((y != -100).sum())
+            if not tokens:
+                raise ValueError("Response batch contains no scored tokens")
+            loss = float(model(x, labels=y).loss)
+            if not math.isfinite(loss):
+                raise ValueError("Non-finite response loss")
+            loss_sum += loss * tokens
+            count += tokens
+    return loss_sum / count
 
 
 def _validate_base(checkpoint:Path,tokenizer_file:Path,*,require_pinned:bool,
                    pinned_checkpoint_sha256:str=V016_BASE_BEST_SHA256):
     if (not checkpoint.is_file() or checkpoint.is_symlink() or
-        checkpoint.stat().st_size>MAX_BASE_CHECKPOINT_BYTES or
         not tokenizer_file.is_file() or tokenizer_file.is_symlink()):
-        raise ValueError('Missing, symlinked or oversized model files')
-    checkpoint_sha=sha_file(checkpoint);tok_sha=sha_file(tokenizer_file)
-    if require_pinned and (checkpoint_sha!=pinned_checkpoint_sha256 or tok_sha!=V016_TOKENIZER_SHA256):
-        raise ValueError('The source checkpoint/tokenizer differs from pinned real-Java v0.16 training')
-    state=torch.load(checkpoint,map_location='cpu',weights_only=True)
+        raise ValueError("Missing or symlinked model files")
+    size = checkpoint.stat().st_size
+    if size > MAX_BASE_CHECKPOINT_BYTES:
+        raise ValueError("Oversized model file")
+    # Bind deserialization to exactly the bytes checked against the pin.
+    with checkpoint.open("rb") as handle:
+        data = handle.read(size + 1)
+    if len(data) != size:
+        raise ValueError("Checkpoint size changed during validation")
+    checkpoint_sha = hashlib.sha256(data).hexdigest()
+    tok_sha = sha_file(tokenizer_file)
+    if require_pinned and (checkpoint_sha != pinned_checkpoint_sha256 or tok_sha != V016_TOKENIZER_SHA256):
+        raise ValueError("The checkpoint or tokenizer differs from pinned SHA-256")
+    state = torch.load(BytesIO(data), map_location="cpu", weights_only=True)
     if not state.get('train_state',{}).get('tokenizer_sha256'):
         raise ValueError('Checkpoint is missing a tokenizer identity hash')
     verify_checkpoint_tokenizer(state,tokenizer_file)
@@ -186,6 +199,18 @@ def extend_rope_context(config:ModelConfig, target_context:int|None) -> ModelCon
     if extended.parameter_count()!=config.parameter_count():
         raise ValueError('Context extension must not allocate new parameters')
     return extended
+
+
+def load_pinned_context_pair(base: Path, best: Path, tokenizer_file: Path
+                             ) -> tuple[dict, ModelConfig, dict, ModelConfig]:
+    """Check both historical identities and the RoPE extension before scoring."""
+    base_state, original, _, _ = _validate_base(
+        base, tokenizer_file, require_pinned=True, pinned_checkpoint_sha256=V017_SFT_BEST_SHA256)
+    best_state, config, _, _ = _validate_base(
+        best, tokenizer_file, require_pinned=True, pinned_checkpoint_sha256=V018_SFT_BEST_SHA256)
+    if config != extend_rope_context(original, 384):
+        raise ValueError("Unexpected v0.18 model context")
+    return base_state, original, best_state, config
 
 
 def restore_verified_base_weights(model:SagaTransformer, checkpoint_state:dict,
@@ -614,16 +639,14 @@ def train_instruction_sft(base_checkpoint:str|Path,tokenizer_file:str|Path,
         if not test_rows:raise ValueError('No accepted held-out test examples')
         test_sample=eval_sample(test_rows,test_count)
         last_test=response_loss(model,test_sample)
-        checkpoint_load(best_path,model)
-        best_test=response_loss(model,test_sample)
-        # Baseline diagnostic on the same held-out tests, after all checkpoint selection.
+        # Score and optionally compile each set of weights before switching models.
         restore_verified_base_weights(model,state,original_cfg)
         base_test=response_loss(model,test_sample)
-        # Compile-only generation: baseline and best on the exact same heldout prompts.
-        baseline_compile={'status':'NOT_RUN'};best_compile={'status':'NOT_RUN'}
         if compile_cases:
             baseline_compile=heldout_compilation(model,tokenizer,test_rows,max_cases=compile_cases)
-            checkpoint_load(best_path,model)
+        checkpoint_load(best_path,model)
+        best_test=response_loss(model,test_sample)
+        if compile_cases:
             best_compile=heldout_compilation(model,tokenizer,test_rows,max_cases=compile_cases)
     report={'status':'TRAINED_CPU','phase':'JAVA_INSTRUCTION_SFT','model_origin':origin,'source_pin_status':pin_status,
             'checkpoint_sha256_base':base_sha,'tokenizer_sha256':tok_sha,

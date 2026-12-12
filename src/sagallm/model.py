@@ -1,5 +1,6 @@
 """Native PyTorch decoder-only Transformer: GQA, RoPE, RMSNorm and SwiGLU."""
 from __future__ import annotations
+from contextlib import contextmanager
 from dataclasses import dataclass
 import math
 import time
@@ -9,6 +10,21 @@ from torch.nn import functional as F
 from .config import ModelConfig
 
 KVCache = tuple[torch.Tensor, torch.Tensor]
+
+
+@contextmanager
+def evaluation_mode(model: nn.Module):
+    """Temporarily disable training and gradients, including on early exit."""
+    training = [module for module in model.modules() if module.training]
+    if training:
+        model.eval()
+    try:
+        with torch.inference_mode():
+            yield
+    finally:
+        # Recursive train() would re-enable submodules explicitly left in eval mode.
+        for module in training:
+            module.training = True
 
 
 @dataclass
@@ -78,9 +94,8 @@ class GroupedQueryAttention(nn.Module):
         mask = None
         causal = previous == 0
         if previous:
-            query_positions = torch.arange(previous, previous + length, device=x.device)[:, None]
             key_positions = torch.arange(previous + length, device=x.device)[None, :]
-            mask = query_positions >= key_positions
+            mask = positions[:, None] >= key_positions
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=causal, dropout_p=0.0)
         out = out.transpose(1, 2).contiguous().view(batch, length, self.heads*self.head_dim)
         return self.o_proj(out), updated
@@ -149,12 +164,11 @@ class SagaTransformer(nn.Module):
             loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)).float(), labels.reshape(-1), ignore_index=-100)
         return ModelOutput(logits=logits, loss=loss, past_key_values=caches)
 
-    @torch.inference_mode()
     def generate(self, input_ids: torch.Tensor, max_new_tokens: int = 32, temperature: float = 1.0,
                  top_k: int = 0, top_p: float = 1.0, eos_token_id: int | None = None,
                  deadline_monotonic: float | None = None,
                  vocab_limit: int | None = None) -> torch.Tensor:
-        if temperature < 0 or top_k < 0 or not (0 < top_p <= 1):
+        if not math.isfinite(temperature) or temperature < 0 or top_k < 0 or not (0 < top_p <= 1):
             raise ValueError("Invalid sampling parameters")
         if vocab_limit is not None and not (1 <= vocab_limit <= self.config.vocab_size):
             raise ValueError('vocab_limit must be within model vocabulary')
@@ -162,41 +176,41 @@ class SagaTransformer(nn.Module):
             raise ValueError("Provide a non-empty prompt with shape (batch, sequence)")
         if max_new_tokens < 0:
             raise ValueError("max_new_tokens must be nonnegative")
-        self.eval()
-        result = input_ids
-        cache = None
-        next_input = result[:, -self.config.max_position_embeddings:]
-        finished = torch.zeros(result.size(0), device=result.device, dtype=torch.bool)
-        for _ in range(max_new_tokens):
-            if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
-                raise TimeoutError('Generation exceeded the cooperative time budget')
-            if cache is not None and cache[0][0].size(-2) + next_input.size(1) > self.config.max_position_embeddings:
-                cache = None
-                next_input = result[:, -self.config.max_position_embeddings:]
-            out = self.forward(next_input, past_key_values=cache, use_cache=True)
-            scores = out.logits[:, -1, :].float()
-            if vocab_limit is not None:
-                scores[:, vocab_limit:] = float('-inf')
-            if temperature == 0:
-                token = scores.argmax(dim=-1, keepdim=True)
-            else:
-                scores = scores / temperature
-                if top_k:
-                    threshold = scores.topk(min(top_k, scores.size(-1))).values[..., -1, None]
-                    scores = scores.masked_fill(scores < threshold, float("-inf"))
-                if top_p < 1.0:
-                    ordered, indices = torch.sort(scores, descending=True)
-                    cumulative = ordered.softmax(-1).cumsum(-1)
-                    exclude = cumulative - ordered.softmax(-1) >= top_p
-                    ordered = ordered.masked_fill(exclude, float("-inf"))
-                    scores = torch.full_like(scores, float("-inf")).scatter(-1, indices, ordered)
-                token = torch.multinomial(scores.softmax(-1), num_samples=1)
-            if eos_token_id is not None:
-                token = torch.where(finished[:, None], eos_token_id, token)
-                finished |= token[:, 0] == eos_token_id
-            result = torch.cat((result, token), dim=1)
-            cache = out.past_key_values
-            next_input = token
-            if finished.all() and eos_token_id is not None:
-                break
-        return result
+        with evaluation_mode(self):
+            result = input_ids
+            cache = None
+            next_input = result[:, -self.config.max_position_embeddings:]
+            finished = torch.zeros(result.size(0), device=result.device, dtype=torch.bool)
+            for _ in range(max_new_tokens):
+                if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
+                    raise TimeoutError('Generation exceeded the cooperative time budget')
+                if cache is not None and cache[0][0].size(-2) + next_input.size(1) > self.config.max_position_embeddings:
+                    cache = None
+                    next_input = result[:, -self.config.max_position_embeddings:]
+                out = self.forward(next_input, past_key_values=cache, use_cache=True)
+                scores = out.logits[:, -1, :].float()
+                if vocab_limit is not None:
+                    scores[:, vocab_limit:] = float('-inf')
+                if temperature == 0:
+                    token = scores.argmax(dim=-1, keepdim=True)
+                else:
+                    scores = scores / temperature
+                    if top_k:
+                        threshold = scores.topk(min(top_k, scores.size(-1))).values[..., -1, None]
+                        scores = scores.masked_fill(scores < threshold, float("-inf"))
+                    if top_p < 1.0:
+                        ordered, indices = torch.sort(scores, descending=True)
+                        probabilities = ordered.softmax(-1)
+                        exclude = probabilities.cumsum(-1) - probabilities >= top_p
+                        ordered = ordered.masked_fill(exclude, float("-inf"))
+                        scores = torch.full_like(scores, float("-inf")).scatter(-1, indices, ordered)
+                    token = torch.multinomial(scores.softmax(-1), num_samples=1)
+                if eos_token_id is not None:
+                    token = torch.where(finished[:, None], eos_token_id, token)
+                    finished |= token[:, 0] == eos_token_id
+                result = torch.cat((result, token), dim=1)
+                cache = out.past_key_values
+                next_input = token
+                if eos_token_id is not None and finished.all():
+                    break
+            return result

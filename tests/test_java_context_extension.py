@@ -8,6 +8,8 @@ from dataclasses import replace
 import pytest
 import torch
 
+from scripts import audit_v018_training, evaluate_java_context_pair, evaluate_java_prompt_dev
+from sagallm import java_instruction_sft as sft
 from sagallm.config import ModelConfig
 from sagallm.java_diverse_corpus import build_java_diverse_corpus
 from sagallm.java_instruction_sft import (
@@ -44,6 +46,67 @@ def save_base(tmp_path, config):
     checkpoint_save(checkpoint_path, model, optimizer, 3, config,
                     {'tokenizer_sha256': hashlib.sha256(tokenizer_path.read_bytes()).hexdigest()})
     return checkpoint_path, tokenizer_path
+
+
+def test_java_pair_uses_archived_identities():
+    assert sft.V017_SFT_BEST_SHA256 == audit_v018_training.BASE
+    assert sft.V018_SFT_BEST_SHA256 == audit_v018_training.BEST
+    assert sft.V016_TOKENIZER_SHA256 == audit_v018_training.TOKENIZER
+
+
+@pytest.fixture
+def context_pair(tmp_path, monkeypatch):
+    base, tok = save_base(tmp_path, tiny_config())
+    out = tmp_path / "extended"
+    out.mkdir()
+    best, _ = save_base(out, extend_rope_context(tiny_config(), 384))
+    monkeypatch.setattr(sft, "V016_TOKENIZER_SHA256", sft.sha_file(tok))
+    monkeypatch.setattr(sft, "V017_SFT_BEST_SHA256", sft.sha_file(base))
+    monkeypatch.setattr(sft, "V018_SFT_BEST_SHA256", sft.sha_file(best))
+    return base, best, tok
+
+
+@pytest.mark.parametrize("script", [evaluate_java_context_pair, evaluate_java_prompt_dev])
+def test_wrong_weights_rejected_before_scoring(script, context_pair, tmp_path):
+    base, best, tok = context_pair
+    # Replace only the weights with another valid checkpoint of the same shape.
+    save_base(best.parent, extend_rope_context(tiny_config(), 384))
+    with pytest.raises(ValueError, match="differs from pinned"):
+        script.evaluate(base, best, tok, tmp_path / "no-data")
+
+
+def test_pair_scores_verified_states_without_reopening_best(context_pair, tmp_path, monkeypatch):
+    base, best, tok = context_pair
+    expected = [torch.load(p, weights_only=True)["model"]["embedding.weight"] for p in (base, best)]
+    captured = []
+
+    def record(model, tokenizer, rows, *, max_cases):
+        captured.append(model.embedding.weight.detach().clone())
+        return {"compiled": 0}
+
+    monkeypatch.setattr(evaluate_java_context_pair, "verify_java_diverse_corpus", lambda _: None)
+    monkeypatch.setattr(sft, "read_split", lambda *a, **kw: ([source_row()], {}))
+    monkeypatch.setattr(sft, "compile_heldout_references", lambda *a, **kw: best.unlink())
+    monkeypatch.setattr(sft, "heldout_compilation", record)
+    report = evaluate_java_context_pair.evaluate(base, best, tok, tmp_path, cases=1)
+    assert report["best_sha256"] == sft.V018_SFT_BEST_SHA256
+    assert len(captured) == 2
+    assert all(torch.equal(actual, want) for actual, want in zip(captured, expected))
+
+
+@pytest.mark.parametrize("script", [evaluate_java_context_pair, evaluate_java_prompt_dev])
+def test_incomplete_windows_stop_before_compilation(script, context_pair, tmp_path, monkeypatch):
+    splits = []
+
+    def too_short(root, split, *args, **kwargs):
+        splits.append(split)
+        return [source_row()], {}
+
+    monkeypatch.setattr(script, "verify_java_diverse_corpus", lambda _: None)
+    monkeypatch.setattr(sft, "read_split", too_short)
+    with pytest.raises(ValueError, match="Too few"):
+        script.evaluate(*context_pair, tmp_path)
+    assert splits == (["validation"] if script is evaluate_java_prompt_dev else ["test"])
 
 
 def test_only_rope_limit_changes_and_bounds_are_enforced():
