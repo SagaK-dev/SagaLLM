@@ -2,12 +2,13 @@
 from __future__ import annotations
 import hashlib
 import json
+import math
 from pathlib import Path
 import torch
 from .config import ModelConfig
 from .model import SagaTransformer
 from .tokenization import ByteBPETokenizer, load_tokenizer
-from .training import checkpoint_load, checkpoint_save, resolve_device, verify_checkpoint_tokenizer
+from .training import restore_checkpoint, checkpoint_save, resolve_device, verify_checkpoint_tokenizer
 
 
 def format_sft_example(messages: list[dict], tokenizer: ByteBPETokenizer, max_length: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -31,7 +32,7 @@ def format_sft_example(messages: list[dict], tokenizer: ByteBPETokenizer, max_le
 def sft_train(base_checkpoint: str | Path, tokenizer_file: str | Path, dataset_file: str | Path,
               output_checkpoint: str | Path, *, steps: int = 4, lr: float = 1e-4,
               device_name: str = "auto", allow_large: bool = False, seed: int = 42) -> dict:
-    if steps < 1 or lr <= 0:
+    if steps < 1 or not math.isfinite(lr) or lr <= 0:
         raise ValueError("steps and lr must be positive")
     state = torch.load(base_checkpoint, map_location="cpu", weights_only=True)
     config = ModelConfig(**state["config"])
@@ -50,10 +51,10 @@ def sft_train(base_checkpoint: str | Path, tokenizer_file: str | Path, dataset_f
     torch.manual_seed(seed)
     device = resolve_device(device_name)
     model = SagaTransformer(config)
-    checkpoint_load(base_checkpoint, model)
+    restore_checkpoint(state, model)
+    del state
     model.to(device).train()
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
-    losses = []
     for i in range(steps):
         x, y = examples[i % len(examples)]
         optimizer.zero_grad(set_to_none=True)
@@ -61,10 +62,9 @@ def sft_train(base_checkpoint: str | Path, tokenizer_file: str | Path, dataset_f
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
-        losses.append(float(loss.item()))
     checkpoint_save(output_checkpoint, model, optimizer, steps, config,
                    {"stage": "sft", "source_checkpoint": str(base_checkpoint),
                     "dataset_sha256": hashlib.sha256(Path(dataset_file).read_bytes()).hexdigest(),
                     "tokenizer_sha256": hashlib.sha256(Path(tokenizer_file).read_bytes()).hexdigest()})
-    return {"steps": steps, "final_loss": losses[-1], "checkpoint": str(output_checkpoint),
+    return {"steps": steps, "final_loss": float(loss.item()), "checkpoint": str(output_checkpoint),
             "examples": len(examples), "device": str(device), "stage": "sft"}

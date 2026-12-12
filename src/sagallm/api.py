@@ -11,8 +11,8 @@ import time
 import torch
 from .config import ModelConfig
 from .model import SagaTransformer
-from .tokenization import ByteBPETokenizer, load_tokenizer
-from .training import checkpoint_load, resolve_device, verify_checkpoint_tokenizer
+from .tokenization import load_tokenizer
+from .training import restore_checkpoint, resolve_device, verify_checkpoint_tokenizer
 
 
 def create_app(checkpoint: str | Path, tokenizer_file: str | Path, *, api_key: str | None = None,
@@ -32,7 +32,7 @@ def create_app(checkpoint: str | Path, tokenizer_file: str | Path, *, api_key: s
     if tokenizer.vocab_size > config.vocab_size:
         raise ValueError('Tokenizer vocabulary exceeds checkpoint vocab')
     model = SagaTransformer(config)
-    checkpoint_load(checkpoint, model)
+    restore_checkpoint(state, model)
     device = resolve_device(device_name)
     model.to(device).eval()
     inference_slots = BoundedSemaphore(value=max_concurrent)
