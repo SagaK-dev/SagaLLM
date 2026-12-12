@@ -89,8 +89,36 @@ jobs:
           path: f8-preflight/
           if-no-files-found: error
           retention-days: 90
+      - name: Repeat the synthetic matrix with restricted CPU dispatch
+        env:
+          ATEN_CPU_CAPABILITY: avx2
+          MKL_CBWR: COMPATIBLE
+        run: |
+          set -euo pipefail
+          py="$RUNNER_TEMP/f8-venv/bin/python"
+          "$py" - <<'PY'
+          import torch
+          print(torch.__config__.parallel_info())
+          if torch.backends.cpu.get_cpu_capability() != "AVX2" or not torch.backends.mkl.is_available():
+              raise SystemExit("Expected AVX2 dispatch and an MKL build")
+          PY
+          "$py" -m scripts.audit_curriculum_runtime_matrix run --output controlled-matrix
+          "$py" -m scripts.audit_curriculum_runtime_matrix candidate --output controlled-matrix
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: curriculum-controlled-matrix-${{ matrix.host }}
+          path: controlled-matrix/
+          if-no-files-found: error
+          retention-days: 90
   compare:
     needs: observe
+    if: ${{ !cancelled() && needs.observe.result != 'skipped' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [f8, controlled]
+    env:
+      PROFILE: ${{ matrix.profile }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -108,7 +136,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/f8-compare" f8-result
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" > "$RUNNER_TEMP/f8-compare/artifacts.json"
           for host in a b; do
-            name="curriculum-f8-matrix-$host"
+            name="curriculum-$PROFILE-matrix-$host"
             item=$(jq -ce --arg n "$name" '[.artifacts[] | select(.name==$n and .expired==false)] | if length==1 then .[0] else error("artifact ambiguity") end' "$RUNNER_TEMP/f8-compare/artifacts.json")
             id=$(jq -er '.id' <<< "$item")
             sha=$(jq -er '.digest | select(startswith("sha256:")) | sub("^sha256:";"")' <<< "$item")
@@ -123,7 +151,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
-          name: curriculum-f8-cross-job-comparison
+          name: curriculum-${{ matrix.profile }}-cross-job-comparison
           path: f8-result/
           if-no-files-found: error
           retention-days: 90
