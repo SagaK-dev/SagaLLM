@@ -1,3 +1,4 @@
+import pytest
 import torch
 from sagallm.config import ModelConfig
 from sagallm.model import SagaTransformer
@@ -45,3 +46,14 @@ def test_generate_greedy_reproducible():
     x = torch.tensor([[1, 6, 12]], dtype=torch.long)
     assert torch.equal(model.generate(x, max_new_tokens=4, temperature=0),
                        model.generate(x, max_new_tokens=4, temperature=0))
+
+
+def test_nucleus_sampling_and_nonfinite_temperature():
+    model = SagaTransformer(ModelConfig.load('configs/model/tiny.yaml')).eval()
+    prompt = torch.tensor([[1, 6, 12]])
+    # The smallest nucleus always contains the most probable token.
+    greedy = model.generate(prompt, max_new_tokens=3, temperature=0)
+    assert torch.equal(greedy, model.generate(prompt, max_new_tokens=3, top_p=1e-8))
+    for invalid in (float('inf'), float('nan')):
+        with pytest.raises(ValueError, match="sampling"):
+            model.generate(prompt, temperature=invalid)

@@ -11,7 +11,7 @@ from .data import prepare_data, read_documents
 from .shards import prepare_shards, tokenize_shards
 from .model import SagaTransformer
 from .tokenization import ByteBPETokenizer, FastBPETokenizer, load_tokenizer
-from .training import checkpoint_load, pretrain, resolve_device, verify_checkpoint_tokenizer
+from .training import restore_checkpoint, pretrain, resolve_device, verify_checkpoint_tokenizer
 
 
 def doctor() -> dict:
@@ -422,7 +422,7 @@ def main(argv: list[str] | None = None) -> None:
         if tokenizer.vocab_size > config.vocab_size:
             raise ValueError("Tokenizer vocabulary exceeds checkpoint model vocabulary")
         model = SagaTransformer(config)
-        checkpoint_load(args.checkpoint, model)
+        restore_checkpoint(state, model)
         model.to(device).eval()
         ids = torch.tensor([tokenizer.encode(args.prompt, add_bos=True)], dtype=torch.long, device=device)
         new_ids = model.generate(ids, max_new_tokens=args.max_new_tokens, temperature=args.temperature,

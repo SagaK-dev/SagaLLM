@@ -5,7 +5,6 @@ bundled or verified standard benchmark. It never fetches external datasets.
 """
 from __future__ import annotations
 
-import hashlib
 from collections import defaultdict
 import math
 import json
@@ -20,7 +19,7 @@ from .curation import normalized_text
 from .model import SagaTransformer
 from .shards import safe_shard_path, sha256_file
 from .tokenization import load_tokenizer
-from .training import checkpoint_load, resolve_device, verify_checkpoint_tokenizer
+from .training import restore_checkpoint, resolve_device, verify_checkpoint_tokenizer
 
 
 class BenchmarkContaminationError(ValueError):
@@ -202,7 +201,8 @@ def evaluate_choices(checkpoint: str | Path, tokenizer_path: str | Path, data_pa
         raise ValueError('Benchmark refuses to allocate models over 200M parameters in this CPU-first harness')
     device = resolve_device(device_name)
     model = SagaTransformer(config)
-    checkpoint_load(checkpoint, model)
+    restore_checkpoint(checkpoint_state, model)
+    del checkpoint_state
     model.to(device).eval()
     rows, passed = [], 0
     by_subject = defaultdict(lambda: {'questions': 0, 'correct': 0})

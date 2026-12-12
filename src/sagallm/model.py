@@ -78,9 +78,8 @@ class GroupedQueryAttention(nn.Module):
         mask = None
         causal = previous == 0
         if previous:
-            query_positions = torch.arange(previous, previous + length, device=x.device)[:, None]
             key_positions = torch.arange(previous + length, device=x.device)[None, :]
-            mask = query_positions >= key_positions
+            mask = positions[:, None] >= key_positions
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=causal, dropout_p=0.0)
         out = out.transpose(1, 2).contiguous().view(batch, length, self.heads*self.head_dim)
         return self.o_proj(out), updated
@@ -154,7 +153,7 @@ class SagaTransformer(nn.Module):
                  top_k: int = 0, top_p: float = 1.0, eos_token_id: int | None = None,
                  deadline_monotonic: float | None = None,
                  vocab_limit: int | None = None) -> torch.Tensor:
-        if temperature < 0 or top_k < 0 or not (0 < top_p <= 1):
+        if not math.isfinite(temperature) or temperature < 0 or top_k < 0 or not (0 < top_p <= 1):
             raise ValueError("Invalid sampling parameters")
         if vocab_limit is not None and not (1 <= vocab_limit <= self.config.vocab_size):
             raise ValueError('vocab_limit must be within model vocabulary')
@@ -186,8 +185,8 @@ class SagaTransformer(nn.Module):
                     scores = scores.masked_fill(scores < threshold, float("-inf"))
                 if top_p < 1.0:
                     ordered, indices = torch.sort(scores, descending=True)
-                    cumulative = ordered.softmax(-1).cumsum(-1)
-                    exclude = cumulative - ordered.softmax(-1) >= top_p
+                    probabilities = ordered.softmax(-1)
+                    exclude = probabilities.cumsum(-1) - probabilities >= top_p
                     ordered = ordered.masked_fill(exclude, float("-inf"))
                     scores = torch.full_like(scores, float("-inf")).scatter(-1, indices, ordered)
                 token = torch.multinomial(scores.softmax(-1), num_samples=1)
@@ -197,6 +196,6 @@ class SagaTransformer(nn.Module):
             result = torch.cat((result, token), dim=1)
             cache = out.past_key_values
             next_input = token
-            if finished.all() and eos_token_id is not None:
+            if eos_token_id is not None and finished.all():
                 break
         return result

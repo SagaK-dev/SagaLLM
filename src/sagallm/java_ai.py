@@ -7,7 +7,6 @@ Java. A javac pass is not a sandbox or evidence that a program is safe/correct.
 from __future__ import annotations
 
 import difflib
-import hashlib
 import json
 import re
 import tempfile
@@ -108,20 +107,13 @@ def build_toy_java_sft(output: str | Path) -> dict:
 class LocalCheckpointGenerator:
     """Load *local* SagaLLM weights and tokenize/generate with explicit bounds."""
 
-    @staticmethod
-    def _hash_file(path: Path) -> str:
-        h = hashlib.sha256()
-        with path.open("rb") as stream:
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                h.update(block)
-        return h.hexdigest()
-
     def __init__(self, checkpoint: str | Path, tokenizer_path: str | Path, *, device: str = "cpu"):
         import torch
         from .config import ModelConfig
         from .model import SagaTransformer
+        from .shards import sha256_file
         from .tokenization import load_tokenizer
-        from .training import checkpoint_load, resolve_device, verify_checkpoint_tokenizer
+        from .training import restore_checkpoint, resolve_device, verify_checkpoint_tokenizer
 
         if device not in ("cpu", "cuda", "mps"):
             raise ValueError("Choose an explicit device: cpu, cuda or mps")
@@ -145,12 +137,12 @@ class LocalCheckpointGenerator:
             raise ValueError("Tokenizer vocab exceeds checkpoint model vocab")
         self.device = resolve_device(device)
         model = SagaTransformer(config)
-        checkpoint_load(self.checkpoint, model)
+        restore_checkpoint(state, model)
         self.model = model.to(self.device).eval()
         self.tokenizer = tokenizer
         self.max_context = config.max_position_embeddings
-        self.checkpoint_sha256 = self._hash_file(self.checkpoint)
-        self.tokenizer_sha256 = self._hash_file(self.tokenizer_path)
+        self.checkpoint_sha256 = sha256_file(self.checkpoint)
+        self.tokenizer_sha256 = sha256_file(self.tokenizer_path)
 
     def __call__(self, prompt: str, *, max_new_tokens: int = 256) -> str:
         import torch

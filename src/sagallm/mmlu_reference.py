@@ -9,11 +9,9 @@ from __future__ import annotations
 import csv
 from collections import Counter, defaultdict
 from datetime import date
-import hashlib
 import json
 from pathlib import Path
 import re
-from typing import Iterable
 
 import torch
 from torch.nn import functional as F
@@ -23,7 +21,7 @@ from .config import ModelConfig
 from .model import SagaTransformer
 from .shards import sha256_file
 from .tokenization import load_tokenizer
-from .training import checkpoint_load, resolve_device, verify_checkpoint_tokenizer
+from .training import restore_checkpoint, resolve_device, verify_checkpoint_tokenizer
 
 
 INVENTORY_FORMAT = 'sagallm-mmlu-inventory-v1'
@@ -301,10 +299,10 @@ def evaluate_mmlu(checkpoint: str | Path, tokenizer_path: str | Path,
 
     device = resolve_device(device_name)
     model = SagaTransformer(config)
-    checkpoint_load(checkpoint, model)
+    restore_checkpoint(state, model)
+    del state
     model.to(device).eval()
     correct = 0
-    counts = Counter()
     histogram = Counter()
     per_subject = defaultdict(lambda: {'questions': 0, 'correct': 0})
     results = []
