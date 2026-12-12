@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
 
+from sagallm import java_instruction_sft as sft
 from sagallm.config import ModelConfig
 from sagallm.java_instruction_sft import (
     _validate_base, compact_prompt, encode_row, eval_sample, interleaved_order,
@@ -71,6 +72,26 @@ def test_padding_ignore_labels_preserves_response_token_counts():
     assert response_loss(model,[a,b],batch_size=2)>0
 
 
+def test_response_loss_restores_mode_on_error_and_rejects_empty_targets():
+    model = SagaTransformer(ModelConfig.load("configs/model/tiny.yaml"))
+    item = {"x": torch.tensor([1, 2]), "y": torch.tensor([2, 3])}
+    with patch.object(model, "forward", side_effect=RuntimeError("interrupted")):
+        with pytest.raises(RuntimeError, match="interrupted"):
+            response_loss(model, [item])
+    assert model.training
+
+    model.eval()
+    with pytest.raises(ValueError, match="batch_size"):
+        response_loss(model, [item], batch_size=-1)
+    with pytest.raises(ValueError, match="scored tokens"):
+        response_loss(model, [{**item, "y": torch.full((2,), -100)}])
+    with torch.no_grad():
+        model.embedding.weight.fill_(float("nan"))
+    with pytest.raises(ValueError, match="Non-finite"):
+        response_loss(model, [item])
+    assert not model.training
+
+
 def test_pinned_v016_sha_guards_and_missing_provenance(tmp_path):
     cfg=ModelConfig(vocab_size=260,hidden_size=32,num_layers=1,num_heads=4,
                     num_kv_heads=2,intermediate_size=64,max_position_embeddings=512)
@@ -87,7 +108,7 @@ def test_pinned_v016_sha_guards_and_missing_provenance(tmp_path):
         _validate_base(bad,tok,require_pinned=False)
 
 
-def test_real_canonical_split_two_step_cpu_sft(tmp_path):
+def test_real_canonical_split_two_step_cpu_sft(tmp_path, monkeypatch):
     dataset=tmp_path/'data';build_java_diverse_corpus(dataset)
     cfg=ModelConfig(vocab_size=260,hidden_size=32,num_layers=1,num_heads=4,
                     num_kv_heads=2,intermediate_size=64,max_position_embeddings=512)
@@ -95,9 +116,23 @@ def test_real_canonical_split_two_step_cpu_sft(tmp_path):
     model=SagaTransformer(cfg);optim=torch.optim.AdamW(model.parameters())
     initial=tmp_path/'base.pt'
     checkpoint_save(initial,model,optim,0,cfg,{'tokenizer_sha256':hashlib.sha256(tok.read_bytes()).hexdigest()})
-    result=train_instruction_sft(initial,tok,dataset,tmp_path/'sft',steps=2,
-                 batch_size=2,eval_every=1,eval_count=6,test_count=6,
-                 compile_cases=0,max_seconds=25,require_pinned=False,record_exposure=True)
+    # Inspect both compilation inputs without invoking javac or executing Java.
+    inputs = []
+    def capture(model, tokenizer, rows, *, max_cases):
+        inputs.append((model.embedding.weight.detach().clone(), [r["id"] for r in rows]))
+        return {"status": "NOT_RUN"}
+
+    monkeypatch.setattr(sft, "heldout_compilation", capture)
+    with patch.object(sft, "checkpoint_load", wraps=sft.checkpoint_load) as load:
+        result = train_instruction_sft(
+            initial, tok, dataset, tmp_path / "sft", steps=2, batch_size=2,
+            eval_every=1, eval_count=6, test_count=6, compile_cases=1,
+            max_seconds=25, require_pinned=False, record_exposure=True)
+    assert load.call_count == 1
+    best = torch.load(tmp_path / "sft/java-sft-best.pt", weights_only=True)
+    assert len(inputs) == 2 and inputs[0][1] == inputs[1][1]
+    assert torch.equal(inputs[0][0], model.embedding.weight)
+    assert torch.equal(inputs[1][0], best["model"]["embedding.weight"])
     assert result['model_origin']=='LOCAL_CHECKPOINT_PIN_NOT_REQUIRED'
     assert result['source_pin_status']=='PIN_NOT_REQUIRED'
     assert result['optimizer_spec']['batch_size']==2

@@ -57,3 +57,16 @@ def test_nucleus_sampling_and_nonfinite_temperature():
     for invalid in (float('inf'), float('nan')):
         with pytest.raises(ValueError, match="sampling"):
             model.generate(prompt, temperature=invalid)
+
+
+@pytest.mark.parametrize("training", [True, False])
+def test_generate_restores_mode_on_success_and_timeout(training):
+    model = SagaTransformer(ModelConfig.load("configs/model/tiny.yaml")).train(training)
+    model.blocks[0].train(not training)
+    modes = [m.training for m in model.modules()]
+    prompt = torch.tensor([[1, 6]])
+    with pytest.raises(TimeoutError):
+        model.generate(prompt, max_new_tokens=1, deadline_monotonic=-1)
+    assert [m.training for m in model.modules()] == modes
+    model.generate(prompt, max_new_tokens=1, temperature=0)
+    assert [m.training for m in model.modules()] == modes

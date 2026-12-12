@@ -7,7 +7,7 @@ from pathlib import Path
 import time
 import torch
 from .config import ModelConfig
-from .model import SagaTransformer
+from .model import SagaTransformer, evaluation_mode
 from .tokenization import ByteBPETokenizer, load_tokenizer
 from .shards import TokenShardDataset
 
@@ -53,16 +53,11 @@ def sample_batch(tokens: torch.Tensor | TokenShardDataset, block_size: int, batc
 def _validation_loss(model: SagaTransformer, validation: TokenShardDataset,
                      *, batch_size: int, batches: int, device: torch.device, seed: int) -> float:
     generator = torch.Generator(device='cpu').manual_seed(seed)
-    was_training = model.training
-    model.eval()
     total = 0.0
-    try:
-        with torch.inference_mode():
-            for _ in range(batches):
-                x, y = validation.sample(generator, batch_size, device)
-                total += float(model(x, labels=y).loss.item())
-    finally:
-        model.train(was_training)
+    with evaluation_mode(model):
+        for _ in range(batches):
+            x, y = validation.sample(generator, batch_size, device)
+            total += float(model(x, labels=y).loss.item())
     return total / batches
 
 
