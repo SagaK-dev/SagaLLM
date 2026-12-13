@@ -1,0 +1,64 @@
+name: PR 151 synthetic cold restart and cost
+on:
+  push:
+    branches: [experiment/pr151-replay]
+    paths: ['.github/workflows/pr151-replay.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  sample:
+    if: github.repository == 'SagaK-dev/SagaLLM'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2, 3, 4, 5]
+    env:
+      PYTHONPATH: src
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      PYTHONHASHSEED: '0'
+    steps:
+      - id: cpu
+        name: Identify assigned CPU
+        run: |
+          grep -m1 '^model name' /proc/cpuinfo
+          if [[ '${{ matrix.slot }}' == 1 ]] || grep -qE '^vendor_id[[:space:]]*:[[:space:]]*AuthenticAMD$' /proc/cpuinfo; then
+            echo 'measure=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'Skipping additional non-AMD run'
+          fi
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        if: steps.cpu.outputs.measure == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        if: steps.cpu.outputs.measure == 'true'
+        with:
+          python-version: '3.11.18'
+      - name: Fetch pinned wheel lock
+        if: steps.cpu.outputs.measure == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir "$RUNNER_TEMP/f8-inputs"
+          gh api repos/SagaK-dev/SagaLLM/actions/artifacts/16259381542/zip > "$RUNNER_TEMP/f8-inputs/f4.zip"
+      - name: Install verified wheels and reproduce the restricted synthetic updates
+        if: steps.cpu.outputs.measure == 'true'
+        run: |
+          set -euo pipefail
+          bash scripts/ci/replay-wheels.sh "$RUNNER_TEMP/f8"
+          py="$RUNNER_TEMP/f8-venv/bin/python"
+          export ATEN_CPU_CAPABILITY=avx2 MKL_CBWR=COMPATIBLE
+          "$py" -m scripts.benchmark_adamw --output cost.json
+          "$py" -m scripts.adamw_resume --output study
+          mv cost.json study/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: steps.cpu.outputs.measure == 'true'
+        with:
+          name: adamw-study-${{ matrix.slot }}
+          path: study/
+          if-no-files-found: error
+          retention-days: 90
