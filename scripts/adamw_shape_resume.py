@@ -27,6 +27,7 @@ from scripts.audit_curriculum_production_shape import CFG, LR, row
 PROFILES = ("fp32", "fp64_sqrt", "fp64_sqrt_direct")
 POOL = 8
 MAX_STEPS = 256
+MAX_DIRECT_STEPS = 2048  # Bound shared experimental direct step; shape schedule stays 256.
 DEFAULT_STEPS = 32
 DEFAULT_SPLIT = 17
 WARMUP = 4
@@ -44,7 +45,7 @@ def direct_step(opt, step):
     """
     require(type(opt) is torch.optim.AdamW and len(opt.param_groups) == 1
             and torch.get_default_dtype() == torch.float32
-            and type(step) is int and 1 <= step <= MAX_STEPS,
+            and type(step) is int and 1 <= step <= MAX_DIRECT_STEPS,
             "Unsupported direct AdamW profile")
     group = opt.param_groups[0]
     expected = {"lr": LR, "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.01,
